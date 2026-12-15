@@ -1,0 +1,38 @@
+# Integration test: mounts a RustFS (S3) bucket through FUSE.
+#
+#   docker compose -f test/docker-compose.yml run --rm test
+#   TAGS="integration rclone_all_backends" docker compose -f test/docker-compose.yml run --rm test   # every backend
+name: rclone-test
+
+services:
+  rustfs:
+    image: rustfs/rustfs:latest
+    environment:
+      RUSTFS_ACCESS_KEY: rclone-test
+      RUSTFS_SECRET_KEY: rclone-test-secret
+
+  test:
+    image: golang:1.26
+    depends_on: [rustfs]
+    working_dir: /src
+    volumes:
+      - ..:/src
+      - gomod:/go/pkg/mod
+      - gocache:/root/.cache/go-build
+    environment:
+      S3_ENDPOINT: http://rustfs:9000
+      S3_ACCESS_KEY: rclone-test
+      S3_SECRET_KEY: rclone-test-secret
+      TAGS: ${TAGS:-integration}
+    # FUSE: the device, the right to mount, and fusermount3 from fuse3.
+    devices: ["/dev/fuse:/dev/fuse"]
+    cap_add: [SYS_ADMIN]
+    security_opt: ["apparmor:unconfined"]
+    command:
+      - sh
+      - -c
+      - apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq fuse3 >/dev/null && go test -tags "$$TAGS" -run Integration -v -count=1 -timeout 4m .
+
+volumes:
+  gomod:
+  gocache:

@@ -1,0 +1,46 @@
+# An S3 bucket (RustFS) mounted as /mnt/media on two workers, through rclone
+# as a library. Only worker-a has the credentials: it owns the drive and
+# mounts it at start. The controller mounts worker-a's drive on worker-b,
+# which reaches the bucket through worker-a over Ergo.
+name: rclone-drives
+
+x-node: &node
+  build:
+    context: ../..
+    dockerfile: examples/drives/Dockerfile
+  image: rclone-drives
+
+x-worker: &worker
+  <<: *node
+  # FUSE: the device and the right to mount.
+  devices: ["/dev/fuse:/dev/fuse"]
+  cap_add: [SYS_ADMIN]
+  security_opt: ["apparmor:unconfined"]
+
+services:
+  rustfs:
+    image: rustfs/rustfs:latest
+    environment:
+      RUSTFS_ACCESS_KEY: rclone-example
+      RUSTFS_SECRET_KEY: rclone-example-secret
+
+  worker-a:
+    <<: *worker
+    hostname: worker-a
+    command: ["-role", "owner"]
+    environment:
+      S3_ENDPOINT: http://rustfs:9000
+      S3_ACCESS_KEY: rclone-example
+      S3_SECRET_KEY: rclone-example-secret
+    depends_on: [rustfs]
+
+  worker-b:
+    <<: *worker
+    hostname: worker-b
+    command: ["-role", "worker"]
+
+  controller:
+    <<: *node
+    hostname: controller
+    command: ["-role", "controller"]
+    depends_on: [worker-a, worker-b]

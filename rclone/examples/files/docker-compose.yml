@@ -1,0 +1,41 @@
+# One node writes files, another reads them, through the rclone
+# application's actors, straight on an S3 bucket (RustFS). No FUSE, no
+# privileges, no rclone binary.
+#
+# Only "storage" has the S3 credentials; writer and reader go through it.
+name: rclone-files
+
+x-node: &node
+  build:
+    context: ../..
+    dockerfile: examples/files/Dockerfile
+  image: rclone-files
+
+services:
+  rustfs:
+    image: rustfs/rustfs:latest
+    environment:
+      RUSTFS_ACCESS_KEY: rclone-example
+      RUSTFS_SECRET_KEY: rclone-example-secret
+
+  storage:
+    <<: *node
+    hostname: storage
+    command: ["-role", "storage"]
+    environment:
+      S3_ENDPOINT: http://rustfs:9000
+      S3_ACCESS_KEY: rclone-example
+      S3_SECRET_KEY: rclone-example-secret
+    depends_on: [rustfs]
+
+  writer:
+    <<: *node
+    hostname: writer
+    command: ["-role", "writer"]
+    depends_on: [storage]
+
+  reader:
+    <<: *node
+    hostname: reader
+    command: ["-role", "reader"]
+    depends_on: [storage]
