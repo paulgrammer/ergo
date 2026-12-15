@@ -222,3 +222,7 @@ They run with Docker Compose, on networks that can't reach each other, and start
   cd examples/videoplatform && docker compose up --build
   ```
 
+
+## License
+
+MIT, see [LICENSE](../LICENSE).
