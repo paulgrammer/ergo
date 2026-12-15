@@ -35,6 +35,8 @@ type Lease struct {
 	NotAfter time.Time `json:"not_after"`
 	// Issuer is the fingerprint of the CA that signed the certificate.
 	Issuer string `json:"issuer,omitempty"`
+	// Unsafe are the non-Nebula networks the node is a gateway for.
+	Unsafe []string `json:"unsafe_networks,omitempty"`
 }
 
 // Store persists the Authority state. The Authority only uses it from the

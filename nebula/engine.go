@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"sync"
 	"time"
 
@@ -44,6 +45,9 @@ type engine struct {
 	keyPub   []byte
 	keyPriv  []byte
 	enrolled *Credentials
+
+	// gateway is set while the Gateway forwarding is in place.
+	gateway bool
 }
 
 func newEngine(options Options) plane {
@@ -72,12 +76,37 @@ func (e *engine) start() error {
 		control.Stop()
 		return fmt.Errorf("nebula: start: %w", err)
 	}
+	if err := e.syncGateway(host); err != nil {
+		control.Stop()
+		return err
+	}
 
 	e.mu.Lock()
 	e.control = control
 	e.config = c
 	e.host = host
 	e.mu.Unlock()
+	return nil
+}
+
+// syncGateway sets up the Gateway forwarding for the unsafe networks in the
+// host certificate, or removes it when there are none left.
+func (e *engine) syncGateway(host cert.Certificate) error {
+	g := e.options.Gateway
+	if g == nil {
+		return nil
+	}
+	if len(host.UnsafeNetworks()) == 0 {
+		if e.gateway {
+			e.gateway = false
+			return teardownGateway()
+		}
+		return nil
+	}
+	if err := setupGateway(host.Networks(), host.UnsafeNetworks(), g.Masquerade); err != nil {
+		return err
+	}
+	e.gateway = true
 	return nil
 }
 
@@ -101,6 +130,12 @@ func (e *engine) stop() {
 	e.mu.Unlock()
 	if control == nil {
 		return
+	}
+	if e.gateway {
+		e.gateway = false
+		if err := teardownGateway(); err != nil {
+			e.options.Logger.Warn("nebula gateway: remove masquerade rules", "error", err)
+		}
 	}
 	control.Stop()
 	done := make(chan struct{})
@@ -138,6 +173,9 @@ func (e *engine) reload() error {
 		return fmt.Errorf("nebula: reload config: %w", err)
 	}
 
+	if err := e.syncGateway(host); err != nil {
+		return err
+	}
 	e.mu.Lock()
 	e.host = host
 	e.mu.Unlock()
@@ -249,6 +287,9 @@ func (e *engine) effective() Options {
 	o := e.options
 	if e.enrolled != nil && len(e.enrolled.Lighthouses) > 0 {
 		o.Lighthouses = e.enrolled.Lighthouses
+	}
+	if e.enrolled != nil && len(e.enrolled.UnsafeRoutes) > 0 {
+		o.UnsafeRoutes = append(slices.Clone(o.UnsafeRoutes), e.enrolled.UnsafeRoutes...)
 	}
 	return o
 }

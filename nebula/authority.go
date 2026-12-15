@@ -68,6 +68,10 @@ func (a *authority) Enroll(req EnrollRequest) (Credentials, error) {
 		}
 		groups = g
 	}
+	unsafe, err := a.unsafeNetworks(req)
+	if err != nil {
+		return Credentials{}, err
+	}
 
 	addr, err := a.addressFor(req.Node)
 	if err != nil {
@@ -76,7 +80,7 @@ func (a *authority) Enroll(req EnrollRequest) (Credentials, error) {
 	prefix := netip.PrefixFrom(addr, a.options.Network.Bits())
 
 	signing := a.cas[0]
-	c, err := signPublicKey(signing.Cert, signing.Key, string(req.Node), prefix, groups, req.PublicKey, a.options.CertTTL)
+	c, err := signPublicKey(signing.Cert, signing.Key, string(req.Node), prefix, groups, unsafe, req.PublicKey, a.options.CertTTL)
 	if err != nil {
 		return Credentials{}, err
 	}
@@ -92,6 +96,7 @@ func (a *authority) Enroll(req EnrollRequest) (Credentials, error) {
 		ErgoPort: req.ErgoPort,
 		NotAfter: c.NotAfter(),
 		Issuer:   a.prints[0],
+		Unsafe:   prefixStrings(unsafe),
 	}
 	if err := a.options.Store.SaveLease(lease); err != nil {
 		return Credentials{}, fmt.Errorf("nebula authority: save lease: %w", err)
@@ -102,6 +107,7 @@ func (a *authority) Enroll(req EnrollRequest) (Credentials, error) {
 		Node:        req.Node,
 		Addr:        prefix.String(),
 		Groups:      groups,
+		Unsafe:      prefixStrings(unsafe),
 		Cert:        certPEM,
 		Trust:       a.trust,
 		Lighthouses: slices.Clone(a.options.Lighthouses),
@@ -122,6 +128,7 @@ func (a *authority) Membership() Membership {
 			Addr:     l.Addr,
 			Groups:   l.Groups,
 			ErgoPort: l.ErgoPort,
+			Unsafe:   l.Unsafe,
 		})
 	}
 	slices.SortFunc(m.Members, func(x, y Member) int {
@@ -134,6 +141,42 @@ func (a *authority) Membership() Membership {
 		return 0
 	})
 	return m
+}
+
+// unsafeNetworks checks the networks a gateway asks to route for: each must
+// lie within AuthorityOptions.UnsafeNetworks, and must not overlap the Nebula
+// network.
+func (a *authority) unsafeNetworks(req EnrollRequest) ([]netip.Prefix, error) {
+	var out []netip.Prefix
+	for _, s := range req.UnsafeNetworks {
+		n, err := netip.ParsePrefix(s)
+		if err != nil {
+			return nil, fmt.Errorf("nebula authority: unsafe network %q: %w", s, err)
+		}
+		n = n.Masked()
+		if n.Overlaps(a.options.Network) {
+			return nil, fmt.Errorf("nebula authority: unsafe network %s overlaps the Nebula network %s", n, a.options.Network)
+		}
+		allowed := slices.ContainsFunc(a.options.UnsafeNetworks, func(p netip.Prefix) bool {
+			return p.Bits() <= n.Bits() && p.Contains(n.Addr())
+		})
+		if allowed == false {
+			return nil, fmt.Errorf("nebula authority: %s may not route for %s: not within AuthorityOptions.UnsafeNetworks", req.Node, n)
+		}
+		out = append(out, n)
+	}
+	return out, nil
+}
+
+func prefixStrings(in []netip.Prefix) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]string, len(in))
+	for i, p := range in {
+		out[i] = p.String()
+	}
+	return out
 }
 
 func (a *authority) reserve(node gen.Atom, addr string) error {

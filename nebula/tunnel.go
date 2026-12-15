@@ -87,16 +87,18 @@ func (t *tunnel) HandleMessage(from gen.PID, message any) error {
 	case messageCredentials:
 		creds := m.credentials
 		if t.membership != nil {
-			creds = withMembership(creds, *t.membership)
+			creds = t.withMembership(creds, *t.membership)
 		}
 		return t.apply(creds)
 
 	case messageMembership:
 		t.membership = &m.membership
 		// Most membership changes are new members, which only affect routes.
-		if t.creds != nil && sameTrust(*t.creds, m.membership) == false {
-			if err := t.apply(withMembership(*t.creds, m.membership)); err != nil {
-				return err
+		if t.creds != nil {
+			if next := t.withMembership(*t.creds, m.membership); sameConfig(*t.creds, next) == false {
+				if err := t.apply(next); err != nil {
+					return err
+				}
 			}
 		}
 		t.syncMemberRoutes()
@@ -358,27 +360,54 @@ func (t *tunnel) publish(message any) {
 }
 
 // withMembership returns creds with the trust bundle and lighthouses of the
-// latest membership, so a CA rotation or a new lighthouse reaches Nebula.
-func withMembership(creds Credentials, m Membership) Credentials {
+// latest membership, so a CA rotation or a new lighthouse reaches Nebula, and
+// with routes to the members' unsafe networks (Enrollment.RouteUnsafe).
+func (t *tunnel) withMembership(creds Credentials, m Membership) Credentials {
 	if len(m.Trust) > 0 {
 		creds.Trust = m.Trust
 	}
 	if len(m.Lighthouses) > 0 {
 		creds.Lighthouses = m.Lighthouses
 	}
+	if e := t.options.Enrollment; e != nil && e.RouteUnsafe {
+		creds.UnsafeRoutes = unsafeRoutes(t.Node().Name(), m)
+	}
 	return creds
 }
 
-// sameTrust reports whether the membership carries nothing Nebula does not
-// already have (a new member does not need the data plane reloaded).
-func sameTrust(creds Credentials, m Membership) bool {
-	if len(m.Trust) > 0 && bytes.Equal(m.Trust, creds.Trust) == false {
-		return false
+// unsafeRoutes routes every unsafe network in the membership through the
+// members that are gateways to it. A network this node is a gateway for
+// itself is left out: it is local here.
+func unsafeRoutes(self gen.Atom, m Membership) []UnsafeRoute {
+	local := make(map[string]bool)
+	via := make(map[string][]string)
+	for _, member := range m.Members {
+		for _, n := range member.Unsafe {
+			if member.Node == self {
+				local[n] = true
+				continue
+			}
+			via[n] = append(via[n], bareAddr(member.Addr))
+		}
 	}
-	if len(m.Lighthouses) > 0 && reflect.DeepEqual(m.Lighthouses, creds.Lighthouses) == false {
-		return false
+	var routes []UnsafeRoute
+	for n, gateways := range via {
+		if local[n] {
+			continue
+		}
+		slices.Sort(gateways)
+		routes = append(routes, UnsafeRoute{Route: n, Via: gateways})
 	}
-	return true
+	slices.SortFunc(routes, func(a, b UnsafeRoute) int { return strings.Compare(a.Route, b.Route) })
+	return routes
+}
+
+// sameConfig reports whether next carries nothing Nebula does not already
+// have (a new member, for one, does not need the data plane reloaded).
+func sameConfig(creds, next Credentials) bool {
+	return bytes.Equal(creds.Trust, next.Trust) &&
+		reflect.DeepEqual(creds.Lighthouses, next.Lighthouses) &&
+		reflect.DeepEqual(creds.UnsafeRoutes, next.UnsafeRoutes)
 }
 
 // memberMatch is the static route pattern matching exactly one node name.

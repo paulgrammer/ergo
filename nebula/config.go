@@ -50,9 +50,19 @@ type configRelay struct {
 }
 
 type configTun struct {
-	Disabled bool   `yaml:"disabled"`
-	Dev      string `yaml:"dev,omitempty"`
-	MTU      int    `yaml:"mtu,omitempty"`
+	Disabled     bool                `yaml:"disabled"`
+	Dev          string              `yaml:"dev,omitempty"`
+	MTU          int                 `yaml:"mtu,omitempty"`
+	UnsafeRoutes []configUnsafeRoute `yaml:"unsafe_routes,omitempty"`
+}
+
+// configUnsafeRoute is a tun.unsafe_routes entry. Via is a single gateway
+// address, or a list of {gateway: addr} to balance between several.
+type configUnsafeRoute struct {
+	Route  string `yaml:"route"`
+	Via    any    `yaml:"via"`
+	MTU    int    `yaml:"mtu,omitempty"`
+	Metric int    `yaml:"metric,omitempty"`
 }
 
 type configFirewall struct {
@@ -67,6 +77,8 @@ type configFirewallRule struct {
 	Group  string   `yaml:"group,omitempty"`
 	Groups []string `yaml:"groups,omitempty"`
 	CIDR   string   `yaml:"cidr,omitempty"`
+	// LocalCIDR is "local_cidr": the destination on this host.
+	LocalCIDR string `yaml:"local_cidr,omitempty"`
 }
 
 // pki is the loaded PEM material.
@@ -137,6 +149,25 @@ func render(o Options, p pki) (string, error) {
 		}
 	}
 
+	if o.TunDisabled == false {
+		for _, r := range o.UnsafeRoutes {
+			cr := configUnsafeRoute{Route: r.Route, MTU: r.MTU, Metric: r.Metric}
+			switch len(r.Via) {
+			case 0:
+				return "", fmt.Errorf("nebula: unsafe route %s has no gateway", r.Route)
+			case 1:
+				cr.Via = bareAddr(r.Via[0])
+			default:
+				var via []map[string]string
+				for _, g := range r.Via {
+					via = append(via, map[string]string{"gateway": bareAddr(g)})
+				}
+				cr.Via = via
+			}
+			c.Tun.UnsafeRoutes = append(c.Tun.UnsafeRoutes, cr)
+		}
+	}
+
 	out, err := yaml.Marshal(c)
 	if err != nil {
 		return "", fmt.Errorf("nebula: render config: %w", err)
@@ -154,6 +185,8 @@ func rules(in []FirewallRule) []configFirewallRule {
 			Group:  r.Group,
 			Groups: r.Groups,
 			CIDR:   r.CIDR,
+
+			LocalCIDR: r.LocalCIDR,
 		})
 	}
 	return out

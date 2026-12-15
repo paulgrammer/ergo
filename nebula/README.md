@@ -145,7 +145,7 @@ All three run under `nebula_sup` (one-for-one, transient restarts). The applicat
 | Option | Default | Description |
 |---|---|---|
 | CA/Cert/Key (or *File) | none | Configured PKI. Inline PEM wins over files. Use either this or Enrollment. |
-| Enrollment | none | Get the certificate from a signer: `Signers`, `Groups`, `ErgoPort`, `RouteMembers`, `RetryInterval` (3s), `RenewBefore` (a third of the lifetime), `RenewCheckInterval` (10m), `RenewCheckSpec` (cron spec, replaces the interval check) |
+| Enrollment | none | Get the certificate from a signer: `Signers`, `Groups`, `ErgoPort`, `RouteMembers`, `UnsafeNetworks`, `RouteUnsafe`, `RetryInterval` (3s), `RenewBefore` (a third of the lifetime), `RenewCheckInterval` (10m), `RenewCheckSpec` (cron spec, replaces the interval check) |
 | Authority | none | Make this node a signer (see below) |
 | Routes | none | Static Ergo routes over Nebula |
 | Lighthouses | from signer | Lighthouses a member pins |
@@ -154,7 +154,9 @@ All three run under `nebula_sup` (one-for-one, transient restarts). The applicat
 | ListenHost / ListenPort | 0.0.0.0 / random (4242 for a lighthouse) | UDP socket |
 | Relays / DisableRelays | the lighthouses / false | Fallback when hole punching fails |
 | TunDisabled / TunDevice / MTU | false / Nebula's / 1300 | A tun device needs `CAP_NET_ADMIN` (and `/dev/net/tun` in a container) |
-| Firewall | `AllowAll()` | Nebula firewall rules (`Group`, `Groups`, `Host`, `CIDR`) |
+| Firewall | `AllowAll()` | Nebula firewall rules (`Group`, `Groups`, `Host`, `CIDR`, `LocalCIDR`) |
+| UnsafeRoutes | none | Static routes to non-Nebula networks through gateways (see Unsafe routes) |
+| Gateway | none | Forward into the unsafe networks in this node's certificate: IPv4 forwarding and, with `Masquerade`, an nftables rule. Linux. |
 | Logger | stderr, warnings | Nebula's own logs |
 
 | AuthorityOptions | Default | Description |
@@ -165,6 +167,7 @@ All three run under `nebula_sup` (one-for-one, transient restarts). The applicat
 | Lighthouses / Reserved | none | Lighthouses with a `Node` get their `Addr` reserved |
 | Authorize | accept, with the requested groups | Decide who may enroll and with which groups |
 | Rotation | off | Opt-in automatic CA rotation (see below) |
+| UnsafeNetworks | none | Networks members may be gateways to (see Unsafe routes) |
 
 ### CA rotation
 
@@ -192,6 +195,40 @@ The steps:
 
 Each step is saved in the store, so a restarted signer carries on where it was. Inspect the signer for `ca_signing`, `ca_trusted`, `ca_staged_signs_at` and `certs_from_old_ca`.
 
+### Unsafe routes
+
+A member can be a gateway to a network whose devices don't run Nebula (an office LAN, a VPC), as in Nebula's [unsafe routes guide](https://nebula.defined.net/docs/guides/unsafe_routes/). Every step of that guide is done by the application, with nothing to run or edit on the hosts:
+
+```go
+// The signer: which networks members may be gateways to.
+Authority: &nebula.AuthorityOptions{
+    Network:        netip.MustParsePrefix("10.42.0.0/16"),
+    UnsafeNetworks: []netip.Prefix{netip.MustParsePrefix("192.168.100.0/24")},
+},
+
+// The gateway: the network goes in its certificate, and it forwards the traffic.
+nebula.Options{
+    Enrollment: &nebula.Enrollment{
+        Signers:        []gen.Atom{"hub@hub.example.com"},
+        UnsafeNetworks: []netip.Prefix{netip.MustParsePrefix("192.168.100.0/24")},
+    },
+    Gateway: &nebula.Gateway{Masquerade: true},
+}
+
+// Everyone else: route the gateways' networks through them.
+Enrollment: &nebula.Enrollment{Signers: signers, RouteUnsafe: true},
+```
+
+| Step in the guide | Done by |
+|---|---|
+| Sign the network into the gateway's certificate | The signer, for networks within `AuthorityOptions.UnsafeNetworks` (a request for anything else is refused; `Authorize` sees the request too) |
+| Add `tun.unsafe_routes` on the other hosts | `RouteUnsafe`: from the membership, updated in place as gateways come and go. Several gateways to one network are balanced. |
+| Firewall rules with `local_cidr` on the gateway | `AllowAll()` already covers it. With your own rules, set `LocalCIDR` to the network (or `FirewallAny`) on the inbound rules that should reach it. |
+| `net.ipv4.ip_forward=1` on the gateway | `Gateway`. Where `/proc/sys` is read-only (containers), set the sysctl on the container instead. |
+| Masquerade, or a route back on the LAN | `Gateway.Masquerade`: an nftables rule over netlink (no `iptables` binary), in its own table, removed when Nebula stops |
+
+The gateway needs `CAP_NET_ADMIN`. Configured-PKI nodes can use `Options.UnsafeRoutes` for static routes, with certificates signed with unsafe networks elsewhere.
+
 ## Notes and limits
 
 - **Who may enroll:** anyone who passes the Ergo cookie check. Use TLS and a strong cookie on the signer's acceptor, and use `Authorize` to restrict names and groups.
@@ -210,7 +247,7 @@ They run with Docker Compose, on networks that can't reach each other, and start
   cd examples/ping && docker compose up --build
   ```
 
-- [`examples/managed`](examples/managed): a managed Nebula network, nothing else. A controller runs the network - enrollment, renewal, CA rotation, lighthouse and relay - with a status API, and hosts just join and get a `nebula1` interface any program can use. Set to rotate the CA every few minutes so you can watch it.
+- [`examples/managed`](examples/managed): a managed Nebula network, nothing else. A controller runs the network - enrollment, renewal, CA rotation, lighthouse and relay - with a status API, and hosts just join and get a Nebula interface any program can use. A gateway host routes a site network without Nebula to everyone else (unsafe routes). Set to rotate the CA every few minutes so you can watch it.
 
   ```bash
   cd examples/managed && docker compose up --build

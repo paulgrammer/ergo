@@ -260,3 +260,12 @@ func eventually(t *testing.T, what string, cond func() bool) {
 		time.Sleep(25 * time.Millisecond)
 	}
 }
+
+func (f *fakePlane) lastApplied() Credentials {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.applied) == 0 {
+		return Credentials{}
+	}
+	return f.applied[len(f.applied)-1]
+}

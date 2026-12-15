@@ -7,8 +7,12 @@
 //	            rotation), the lighthouse and the relay. Its state - CAs and
 //	            address leases - is kept on disk. A read-only HTTP API shows
 //	            the network: CAs, rotation progress and hosts.
+//	device      not a Nebula node: a plain HTTP server standing in for a
+//	            device (a printer, a NAS) behind a gateway.
 //	host        enrolls with the controller - no certificates to configure -
-//	            and keeps its Nebula interface up, renewing as it goes.
+//	            and keeps its Nebula interface up, renewing as it goes. With
+//	            -unsafe it is also a gateway to a network without Nebula, and
+//	            the other hosts reach that network through it.
 package main
 
 import (
@@ -46,6 +50,10 @@ func main() {
 	check := flag.Duration("rotate-check", nebula.DefaultRotateCheckInterval, "how often to check for a rotation step (controller)")
 	httpPort := flag.Uint("http-port", 8095, "status API port (controller)")
 	groups := flag.String("groups", "", "comma-separated groups to ask for (host)")
+	unsafeAllow := flag.String("unsafe-allow", "", "comma-separated networks hosts may be gateways to (controller)")
+	unsafe := flag.String("unsafe", "", "comma-separated non-Nebula networks this host is a gateway to (host)")
+	masquerade := flag.Bool("masquerade", true, "a gateway masquerades forwarded traffic, so its network needs no route back (host)")
+	routeUnsafe := flag.Bool("route-unsafe", true, "reach the gateways' networks through them (host)")
 	flag.Parse()
 
 	host, _ := os.Hostname()
@@ -77,6 +85,8 @@ func main() {
 				}},
 				// Opt in: rotate the CA before it expires, with no downtime.
 				Rotation: &nebula.CARotation{Before: *before, Stage: *stage, CheckInterval: *check},
+				// The networks hosts may be gateways to (unsafe routes).
+				UnsafeNetworks: prefixes(*unsafeAllow),
 			},
 			Enrollment: &nebula.Enrollment{Signers: []gen.Atom{ctrl}, Groups: []string{"controller"}},
 		}
@@ -94,9 +104,20 @@ func main() {
 		if *groups != "" {
 			g = strings.Split(*groups, ",")
 		}
-		nopt.Applications = []gen.ApplicationBehavior{nebula.CreateApp(nebula.Options{
-			Enrollment: &nebula.Enrollment{Signers: []gen.Atom{ctrl}, Groups: append([]string{"host"}, g...)},
-		})}
+		options := nebula.Options{
+			Enrollment: &nebula.Enrollment{
+				Signers:     []gen.Atom{ctrl},
+				Groups:      append([]string{"host"}, g...),
+				RouteUnsafe: *routeUnsafe,
+			},
+		}
+		if networks := prefixes(*unsafe); len(networks) > 0 {
+			// A gateway: the networks go in its certificate, and it forwards
+			// the traffic for them.
+			options.Enrollment.UnsafeNetworks = networks
+			options.Gateway = &nebula.Gateway{Masquerade: *masquerade}
+		}
+		nopt.Applications = []gen.ApplicationBehavior{nebula.CreateApp(options)}
 		node, err := ergo.StartNode(name, nopt)
 		fail(err)
 		// The controller is reached over the underlay.
@@ -104,8 +125,17 @@ func main() {
 		fail(node.Network().AddRoute("^"+regexp.QuoteMeta(*controller)+"$", route, 10))
 		node.Wait()
 
+	case "device":
+		// Stands in for a device without Nebula (a printer, a NAS) behind a
+		// gateway. It tells callers the address it sees them at.
+		fmt.Println("device without Nebula, serving on :80")
+		fail(http.ListenAndServe(":80", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			fmt.Printf("request from %s\n", r.RemoteAddr)
+			fmt.Fprintf(w, "hello from %s, a device without Nebula; you reached it from %s\n", host, r.RemoteAddr)
+		})))
+
 	default:
-		fmt.Fprintln(os.Stderr, "-role must be controller or host")
+		fmt.Fprintln(os.Stderr, "-role must be controller, host or device")
 		os.Exit(2)
 	}
 }
@@ -139,8 +169,9 @@ type Host struct {
 	Node    gen.Atom `json:"node"`
 	Addr    string   `json:"addr"`
 	Groups  []string `json:"groups"`
-	Online  bool     `json:"online"`           // has a tunnel to the lighthouse
-	Remote  string   `json:"remote,omitempty"` // its underlay address, as the lighthouse sees it
+	Unsafe  []string `json:"unsafe_networks,omitempty"` // networks it is a gateway to
+	Online  bool     `json:"online"`                    // has a tunnel to the lighthouse
+	Remote  string   `json:"remote,omitempty"`          // its underlay address, as the lighthouse sees it
 	Relayed bool     `json:"relayed,omitempty"`
 }
 
@@ -225,7 +256,7 @@ func (s *status) update() {
 		if slices.Contains(m.Groups, "controller") {
 			continue
 		}
-		h := Host{Node: m.Node, Addr: m.Addr, Groups: m.Groups}
+		h := Host{Node: m.Node, Addr: m.Addr, Groups: m.Groups, Unsafe: m.Unsafe}
 		if p, ok := peers[string(m.Node)]; ok {
 			h.Online, h.Remote, h.Relayed = true, p.Remote, p.Relayed
 		}
@@ -263,6 +294,18 @@ func cas(m nebula.Membership) []CA {
 		}
 	}
 	return list
+}
+
+func prefixes(list string) []netip.Prefix {
+	var out []netip.Prefix
+	for _, s := range strings.Split(list, ",") {
+		if s = strings.TrimSpace(s); s != "" {
+			p, err := netip.ParsePrefix(s)
+			fail(err)
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 func envOr(key, def string) string {

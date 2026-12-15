@@ -58,6 +58,7 @@ func networkTypes() []any {
 		MessageDown{},
 		requestInfo{},
 		Lighthouse{},
+		UnsafeRoute{},
 		Member{},
 		Credentials{},
 		Membership{},

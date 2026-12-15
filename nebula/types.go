@@ -84,6 +84,10 @@ type EnrollRequest struct {
 	// ErgoPort is the node's Ergo acceptor port, published to the other members
 	// so they can route to it over Nebula.
 	ErgoPort uint16
+	// UnsafeNetworks are non-Nebula networks ("192.168.100.0/24") the node
+	// asks to be a gateway for. Each must lie within the signer's
+	// AuthorityOptions.UnsafeNetworks.
+	UnsafeNetworks []string
 }
 
 // EnrollResponse is the signer's reply. Error is set when enrollment failed.
@@ -99,6 +103,9 @@ type Credentials struct {
 	// Addr is the address issued to the node, in CIDR form.
 	Addr   string
 	Groups []string
+	// Unsafe are the non-Nebula networks the node is a gateway for, as signed
+	// into its certificate.
+	Unsafe []string
 	// Cert is the node's certificate (PEM).
 	Cert []byte
 	// Trust is the bundle of trusted CA certificates (PEM).
@@ -106,6 +113,10 @@ type Credentials struct {
 	Lighthouses []Lighthouse
 	NotBefore   time.Time
 	NotAfter    time.Time
+	// UnsafeRoutes reach other members' unsafe networks through them. They
+	// come from the membership (Enrollment.RouteUnsafe), not from the signer's
+	// reply.
+	UnsafeRoutes []UnsafeRoute
 }
 
 // Member is an enrolled node.
@@ -114,6 +125,8 @@ type Member struct {
 	Addr     string
 	Groups   []string
 	ErgoPort uint16
+	// Unsafe are the non-Nebula networks the member is a gateway for.
+	Unsafe []string
 }
 
 // Membership is published by the signer to MembershipEvent whenever it

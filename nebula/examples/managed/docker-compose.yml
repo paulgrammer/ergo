@@ -2,6 +2,9 @@
 # that can't reach each other, which just join. The hosts get a nebula1
 # interface any program can use.
 #
+# The site network has no Nebula at all: its gateway host routes for it
+# (Nebula's unsafe routes), so laptop and server reach the nas there too.
+#
 # The CA lives 10 minutes and certificates 2, so you can watch renewals and a
 # full CA rotation within minutes. Drop the -ca-ttl/-cert-ttl/-rotate-* flags
 # for the defaults (10-year CA, 30-day certificates, rotation 90 days ahead).
@@ -15,7 +18,9 @@ x-node: &node
 
 x-host: &host
   <<: *node
-  entrypoint: ["sh", "-c", "ip route add unreachable $$UNREACHABLE && exec managed \"$$@\"", "--"]
+  entrypoint: ["sh", "-c", "for n in $$UNREACHABLE; do ip route add unreachable $$n metric 4000; done; exec managed \"$$@\"", "--"]
+  # UNREACHABLE cuts the underlay paths Docker would otherwise provide between
+  # the networks. Its metric is high, so Nebula's own routes win over it.
   # Nebula's tun device.
   cap_add: [NET_ADMIN]
   devices: ["/dev/net/tun:/dev/net/tun"]
@@ -26,7 +31,8 @@ services:
     <<: *node
     hostname: controller
     command: ["-role", "controller", "-ca-ttl", "10m", "-cert-ttl", "2m",
-              "-rotate-before", "6m", "-rotate-stage", "1m", "-rotate-check", "5s"]
+              "-rotate-before", "6m", "-rotate-stage", "1m", "-rotate-check", "5s",
+              "-unsafe-allow", "192.168.100.0/24"]
     networks: [office, cloud]
     # CAs and address leases survive restarts: hosts keep their addresses.
     volumes: ["controller-data:/var/lib/nebula"]
@@ -37,15 +43,35 @@ services:
     <<: *host
     hostname: laptop
     command: ["-role", "host", "-groups", "dev"]
-    environment: { UNREACHABLE: 10.221.0.0/24 }
+    environment: { UNREACHABLE: 10.221.0.0/24 192.168.100.0/24 }
     networks: [office]
 
   server:
     <<: *host
     hostname: server
     command: ["-role", "host", "-groups", "prod"]
-    environment: { UNREACHABLE: 10.220.0.0/24 }
+    environment: { UNREACHABLE: 10.220.0.0/24 192.168.100.0/24 }
     networks: [cloud]
+
+  # A gateway to the site network: the controller signs 192.168.100.0/24 into
+  # its certificate, every host routes it through the gateway, and the
+  # gateway forwards and masquerades the traffic - all done by the program.
+  gateway:
+    <<: *host
+    hostname: gateway
+    command: ["-role", "host", "-groups", "gateway", "-unsafe", "192.168.100.0/24"]
+    environment: { UNREACHABLE: 10.220.0.0/24 }
+    # /proc/sys is read-only in a container, so forwarding is turned on here.
+    sysctls: { net.ipv4.ip_forward: 1 }
+    networks: [cloud, site]
+
+  # A device without Nebula on the site network.
+  nas:
+    <<: *node
+    hostname: nas
+    command: ["-role", "device"]
+    networks:
+      site: { ipv4_address: 192.168.100.10 }
 
 volumes:
   controller-data:
@@ -55,3 +81,5 @@ networks:
     ipam: { config: [{ subnet: 10.220.0.0/24 }] }
   cloud:
     ipam: { config: [{ subnet: 10.221.0.0/24 }] }
+  site:
+    ipam: { config: [{ subnet: 192.168.100.0/24 }] }

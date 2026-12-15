@@ -184,6 +184,9 @@ func (e *enroller) enroll(renew bool) {
 		Groups:    e.options.Groups,
 		ErgoPort:  e.options.ErgoPort,
 	}
+	for _, n := range e.options.UnsafeNetworks {
+		req.UnsafeNetworks = append(req.UnsafeNetworks, n.Masked().String())
+	}
 
 	// Prefer the signer that enrolled us; it already knows this node.
 	signers := e.options.Signers

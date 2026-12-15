@@ -69,6 +69,15 @@ type Options struct {
 	// Firewall is the Nebula firewall. Default: AllowAll().
 	Firewall *Firewall
 
+	// UnsafeRoutes reach non-Nebula networks through Nebula hosts acting as
+	// gateways (Nebula's tun.unsafe_routes). With Enrollment, set
+	// Enrollment.RouteUnsafe instead to follow the gateways in the membership;
+	// these are added to those.
+	UnsafeRoutes []UnsafeRoute
+	// Gateway makes this node forward traffic between Nebula and the unsafe
+	// networks in its certificate (Linux only). See Gateway.
+	Gateway *Gateway
+
 	// Logger receives Nebula's logs. Default: stderr at warning level.
 	Logger *slog.Logger
 
@@ -119,6 +128,35 @@ type Route struct {
 	Weight int
 }
 
+// UnsafeRoute sends traffic for a non-Nebula network through Nebula hosts
+// that are gateways to it. The gateways' certificates must carry the network.
+type UnsafeRoute struct {
+	// Route is the network, e.g. "192.168.100.0/24".
+	Route string
+	// Via are the gateways' Nebula addresses. With more than one, flows are
+	// balanced between them, and a gateway that goes away is skipped.
+	Via []string
+	// MTU for the route. Default: the tun MTU.
+	MTU int
+	// Metric for the route in the system route table. Default: 0.
+	Metric int
+}
+
+// Gateway turns on what a host needs to forward Nebula traffic into the
+// unsafe networks in its certificate, without any setup outside the program:
+//
+//   - IPv4 forwarding (net.ipv4.ip_forward). Where /proc/sys is read-only, as
+//     in a container, it must already be on (Docker: sysctls).
+//   - With Masquerade, an nftables rule that rewrites the source of forwarded
+//     traffic to the gateway's own address on the unsafe network, so devices
+//     there need no route back to Nebula. It goes in its own table, removed
+//     when Nebula stops.
+//
+// Both need CAP_NET_ADMIN. Linux only.
+type Gateway struct {
+	Masquerade bool
+}
+
 // Enrollment makes the node obtain its certificate from a signer.
 type Enrollment struct {
 	// Signers are the nodes running an Authority, tried in order. This node may
@@ -134,6 +172,14 @@ type Enrollment struct {
 	// (signers excepted, they stay on the underlay), so connections between
 	// members travel inside Nebula.
 	RouteMembers bool
+	// UnsafeNetworks makes this node a gateway to these non-Nebula networks:
+	// the signer puts them in the certificate (if its
+	// AuthorityOptions.UnsafeNetworks allows), and the membership tells the
+	// other members. Set Gateway as well to forward the traffic.
+	UnsafeNetworks []netip.Prefix
+	// RouteUnsafe routes the other members' unsafe networks through them
+	// (tun.unsafe_routes), following the membership as gateways come and go.
+	RouteUnsafe bool
 	// RetryInterval is the delay between enrollment attempts. Default: 3s.
 	RetryInterval time.Duration
 	// RenewBefore is how long before expiry the certificate is renewed.
@@ -181,6 +227,10 @@ type AuthorityOptions struct {
 	Lighthouses []Lighthouse
 	// Reserved pins nodes to fixed addresses ("100.64.0.10").
 	Reserved map[gen.Atom]string
+	// UnsafeNetworks are the non-Nebula networks members may be gateways for
+	// (Enrollment.UnsafeNetworks). A request for a network outside them is
+	// refused. Default: none - no member can be a gateway.
+	UnsafeNetworks []netip.Prefix
 
 	// Authorize decides whether a node may enroll and which groups it gets.
 	// Default: every node that reached the signer (it passed the Ergo cookie
@@ -238,14 +288,21 @@ type FirewallRule struct {
 	Group  string
 	Groups []string
 	CIDR   string
+	// LocalCIDR selects the destination on this host: its Nebula address by
+	// default, or an unsafe network it is a gateway for. FirewallAny matches
+	// both.
+	LocalCIDR string
 }
 
 // AllowAll is the default firewall: any traffic to and from any Nebula host.
 func AllowAll() *Firewall {
 	any := FirewallRule{Port: FirewallAny, Proto: FirewallAny, Host: FirewallAny}
+	// Inbound also covers traffic a gateway forwards to its unsafe networks.
+	in := any
+	in.LocalCIDR = FirewallAny
 	return &Firewall{
 		Outbound: []FirewallRule{any},
-		Inbound:  []FirewallRule{any},
+		Inbound:  []FirewallRule{in},
 	}
 }
 
@@ -358,6 +415,33 @@ func validate(o Options) error {
 		if r.Before >= a.CATTL {
 			return fmt.Errorf("nebula: Rotation.Before (%s) must be less than CATTL (%s), "+
 				"or a new CA would be due for rotation right away", r.Before, a.CATTL)
+		}
+	}
+	for _, r := range o.UnsafeRoutes {
+		if _, err := netip.ParsePrefix(r.Route); err != nil {
+			return fmt.Errorf("nebula: unsafe route %q: %w", r.Route, err)
+		}
+		if len(r.Via) == 0 {
+			return fmt.Errorf("nebula: unsafe route %s has no gateway", r.Route)
+		}
+		for _, v := range r.Via {
+			if _, err := netip.ParseAddr(bareAddr(v)); err != nil {
+				return fmt.Errorf("nebula: unsafe route %s: gateway %q: %w", r.Route, v, err)
+			}
+		}
+	}
+	if e := o.Enrollment; e != nil {
+		for _, n := range e.UnsafeNetworks {
+			if n.IsValid() == false {
+				return errors.New("nebula: Enrollment.UnsafeNetworks holds an invalid network")
+			}
+		}
+	}
+	if a := o.Authority; a != nil {
+		for _, n := range a.UnsafeNetworks {
+			if n.IsValid() == false || n.Overlaps(a.Network) {
+				return fmt.Errorf("nebula: Authority.UnsafeNetworks: %s is invalid or overlaps the Nebula network", n)
+			}
 		}
 	}
 	for _, lh := range o.Lighthouses {

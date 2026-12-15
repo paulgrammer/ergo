@@ -1,13 +1,19 @@
 # Managed Nebula
 
-A self-hosted managed Nebula network: one controller runs it, hosts just join. There's no application code. The hosts get a `nebula1` interface, and any program can use it.
+A self-hosted managed Nebula network: one controller runs it, hosts just join. There's no application code. The hosts get a Nebula interface (`tun0`), and any program can use it.
 
 | Role | What it does |
 |---|---|
 | `controller` | Certificate authority (enrollment, renewal, automatic CA rotation), lighthouse and relay. Its CAs and address leases are kept on a volume. Serves a read-only status API. |
-| `host` | Enrolls with the controller, with no certificates to configure, and keeps its Nebula interface up, renewing as it goes. |
+| `host` | Enrolls with the controller, with no certificates to configure, and keeps its Nebula interface up, renewing as it goes. With `-unsafe` it is also a gateway to a network without Nebula. |
+| `device` | Not a Nebula node: a plain HTTP server standing in for a printer or a NAS. |
 
-The compose file runs a controller and two hosts, `laptop` and `server`, on networks that can't reach each other.
+The compose file runs:
+
+- a controller;
+- two hosts, `laptop` (office network) and `server` (cloud network), which can't reach each other;
+- a `gateway` host on the cloud and site networks;
+- `nas`, a device without Nebula on the site network, which only the gateway can reach.
 
 ```bash
 docker compose up --build
@@ -19,7 +25,25 @@ The hosts reach each other by their Nebula addresses:
 
 ```bash
 docker compose exec laptop ping 100.64.0.3
-docker compose exec server ip addr show nebula1
+docker compose exec server ip addr show tun0
+```
+
+## Reaching a network without Nebula
+
+The gateway routes for the site network, 192.168.100.0/24 (Nebula's [unsafe routes](https://nebula.defined.net/docs/guides/unsafe_routes/)). The controller signs that network into the gateway's certificate (`-unsafe-allow` lists what it will sign). Every host then routes it through the gateway, and the gateway forwards and masquerades the traffic. The program does all of that: there's no `sysctl`, `iptables` or route to add by hand. Only the compose file turns on `net.ipv4.ip_forward`, because a container can't change it from inside.
+
+```bash
+docker compose exec laptop curl http://192.168.100.10/
+# hello from nas, a device without Nebula; you reached it from 192.168.100.2:59812
+docker compose exec laptop ip route | grep 192.168.100
+# 192.168.100.0/24 dev tun0 scope link mtu 1300
+```
+
+The nas sees the gateway's address (`192.168.100.2`), because of the masquerade, so it needs no route back to Nebula. Without Nebula's route, the laptop can't reach the site network at all. The `unreachable` route the compose file adds is all that's left:
+
+```bash
+docker compose exec laptop sh -c 'ip route del 192.168.100.0/24 dev tun0; curl -m 3 http://192.168.100.10/'
+docker compose restart laptop   # to get the route back
 ```
 
 ## Status
@@ -38,6 +62,7 @@ curl localhost:8095/status        # STATUS_PORT=9000 docker compose up, to publi
   ],
   "hosts": [
     { "node": "host@laptop", "addr": "100.64.0.2/24", "groups": ["host", "dev"], "online": true, "remote": "10.220.0.3:54611" },
+    { "node": "host@gateway", "addr": "100.64.0.4/24", "groups": ["host", "gateway"], "unsafe_networks": ["192.168.100.0/24"], "online": true, "remote": "10.221.0.4:41022" },
     { "node": "host@server", "addr": "100.64.0.3/24", "groups": ["host", "prod"], "online": true, "remote": "10.221.0.3:42702" }
   ]
 }
@@ -77,4 +102,8 @@ For a real deployment, drop the `-ca-ttl`, `-cert-ttl` and `-rotate-*` flags. Th
 | `-rotate-before` / `-rotate-stage` / `-rotate-check` | 90 days / 24h / 1h | controller |
 | `-http-port` | 8095 | controller: status API |
 | `-groups` | | host: extra groups to ask for (every host gets `host`) |
+| `-unsafe-allow` | | controller: comma-separated networks hosts may be gateways to |
+| `-unsafe` | | host: comma-separated networks this host is a gateway to |
+| `-masquerade` | true | host (gateway): masquerade forwarded traffic |
+| `-route-unsafe` | true | host: reach the gateways' networks through them |
 | `ERGO_COOKIE` env | `nebula-managed` | Both |

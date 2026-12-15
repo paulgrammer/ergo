@@ -83,7 +83,7 @@ func NewHostKey() (pub, priv []byte, err error) {
 // CA signs a CSR: the private key stays with the host. The certificate cannot
 // outlive the CA.
 func SignPublicKey(caCertPEM, caKeyPEM []byte, name string, addr netip.Prefix, groups []string, pub []byte, ttl time.Duration) ([]byte, error) {
-	c, err := signPublicKey(caCertPEM, caKeyPEM, name, addr, groups, pub, ttl)
+	c, err := signPublicKey(caCertPEM, caKeyPEM, name, addr, groups, nil, pub, ttl)
 	if err != nil {
 		return nil, err
 	}
@@ -94,7 +94,7 @@ func SignPublicKey(caCertPEM, caKeyPEM []byte, name string, addr netip.Prefix, g
 	return certPEM, nil
 }
 
-func signPublicKey(caCertPEM, caKeyPEM []byte, name string, addr netip.Prefix, groups []string, pub []byte, ttl time.Duration) (cert.Certificate, error) {
+func signPublicKey(caCertPEM, caKeyPEM []byte, name string, addr netip.Prefix, groups []string, unsafe []netip.Prefix, pub []byte, ttl time.Duration) (cert.Certificate, error) {
 	ca, _, err := cert.UnmarshalCertificateFromPEM(caCertPEM)
 	if err != nil {
 		return nil, fmt.Errorf("nebula: parse ca: %w", err)
@@ -113,14 +113,17 @@ func signPublicKey(caCertPEM, caKeyPEM []byte, name string, addr netip.Prefix, g
 		notAfter = ca.NotAfter()
 	}
 	tbs := &cert.TBSCertificate{
-		Version:   cert.Version2,
-		Name:      name,
-		Networks:  []netip.Prefix{addr},
-		Groups:    groups,
-		NotBefore: now,
-		NotAfter:  notAfter,
-		PublicKey: pub,
-		Curve:     curve,
+		Version:  cert.Version2,
+		Name:     name,
+		Networks: []netip.Prefix{addr},
+		Groups:   groups,
+		// UnsafeNetworks are the non-Nebula networks this host is a gateway
+		// for (Nebula's unsafe_routes).
+		UnsafeNetworks: unsafe,
+		NotBefore:      now,
+		NotAfter:       notAfter,
+		PublicKey:      pub,
+		Curve:          curve,
 	}
 	c, err := tbs.Sign(ca, curve, caKey)
 	if err != nil {
