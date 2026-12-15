@@ -52,7 +52,8 @@ func newAuthority(options AuthorityOptions) (*authority, error) {
 
 type authority struct {
 	options  AuthorityOptions
-	cas      []CA
+	cas      []CA     // the first one signs
+	prints   []string // the fingerprints of cas
 	trust    []byte
 	reserved map[gen.Atom]netip.Addr
 	leases   []Lease
@@ -90,6 +91,7 @@ func (a *authority) Enroll(req EnrollRequest) (Credentials, error) {
 		Groups:   groups,
 		ErgoPort: req.ErgoPort,
 		NotAfter: c.NotAfter(),
+		Issuer:   a.prints[0],
 	}
 	if err := a.options.Store.SaveLease(lease); err != nil {
 		return Credentials{}, fmt.Errorf("nebula authority: save lease: %w", err)
@@ -112,6 +114,7 @@ func (a *authority) Membership() Membership {
 	m := Membership{
 		Trust:       a.trust,
 		Lighthouses: slices.Clone(a.options.Lighthouses),
+		Signing:     a.prints[0],
 	}
 	for _, l := range a.leases {
 		m.Members = append(m.Members, Member{
@@ -214,14 +217,155 @@ func (a *authority) loadCA() error {
 		return fmt.Errorf("nebula authority: parse ca: %w", err)
 	}
 	if time.Now().After(ca.NotAfter()) {
+		// A signer that was down when a staged CA should have taken over:
+		// promote it now rather than refuse to start.
+		for i, c := range cas {
+			if i > 0 && c.ActivateAt.IsZero() == false {
+				c.ActivateAt = time.Time{}
+				cas = slices.Insert(slices.Delete(cas, i, i+1), 0, c)
+				if err := a.options.Store.SaveCAs(cas); err != nil {
+					return fmt.Errorf("nebula authority: save ca: %w", err)
+				}
+				return a.use(cas)
+			}
+		}
 		return fmt.Errorf("nebula authority: ca %q expired on %s", ca.Name(), ca.NotAfter())
 	}
 
+	return a.use(cas)
+}
+
+// use makes cas the authority's CAs: the first signs, all are trusted.
+func (a *authority) use(cas []CA) error {
 	var trust bytes.Buffer
+	prints := make([]string, 0, len(cas))
 	for _, c := range cas {
+		fp, err := fingerprint(c.Cert)
+		if err != nil {
+			return err
+		}
+		prints = append(prints, fp)
 		trust.Write(c.Cert)
 	}
-	a.cas = cas
-	a.trust = trust.Bytes()
+	a.cas, a.prints, a.trust = cas, prints, trust.Bytes()
 	return nil
+}
+
+func fingerprint(certPEM []byte) (string, error) {
+	c, _, err := cert.UnmarshalCertificateFromPEM(certPEM)
+	if err != nil {
+		return "", fmt.Errorf("nebula authority: parse ca: %w", err)
+	}
+	return c.Fingerprint()
+}
+
+// Rotation steps, as rotate reports them.
+const (
+	rotateStaged   = "staged"
+	rotatePromoted = "promoted"
+	rotateRetired  = "retired"
+)
+
+// rotate takes the next step of a CA rotation that is due at now, if any,
+// and saves it to the store. See CARotation.
+func (a *authority) rotate(now time.Time) (string, error) {
+	r := a.options.Rotation
+	if r == nil {
+		return "", nil
+	}
+	cas := slices.Clone(a.cas)
+
+	// Promote a staged CA whose time has come.
+	for i, c := range cas {
+		if i == 0 || c.ActivateAt.IsZero() || now.Before(c.ActivateAt) {
+			continue
+		}
+		c.ActivateAt, c.SigningSince = time.Time{}, now
+		cas = slices.Delete(cas, i, i+1)
+		cas = slices.Insert(cas, 0, c)
+		return rotatePromoted, a.save(cas)
+	}
+
+	// Retire an old CA nothing unexpired was signed by - and not before Stage
+	// has passed since the promotion, so members that renewed have had the time
+	// to re-handshake their tunnels with the new certificates. Until then a
+	// tunnel may still run on an old one, and Nebula drops it when its CA
+	// leaves the trust bundle.
+	if since := cas[0].SigningSince; !since.IsZero() && now.Before(since.Add(r.Stage)) {
+		return "", nil
+	}
+	for i := 1; i < len(cas); i++ {
+		if cas[i].ActivateAt.IsZero() == false {
+			continue // staged, not old
+		}
+		if a.inUse(a.prints[i], now) {
+			continue
+		}
+		cas = slices.Delete(cas, i, i+1)
+		return rotateRetired, a.save(cas)
+	}
+
+	// Stage a new CA when the signing one gets close to expiring.
+	for _, c := range cas[1:] {
+		if c.ActivateAt.IsZero() == false {
+			return "", nil // one is staged already
+		}
+	}
+	signing, _, err := cert.UnmarshalCertificateFromPEM(cas[0].Cert)
+	if err != nil {
+		return "", fmt.Errorf("nebula authority: parse ca: %w", err)
+	}
+	if signing.NotAfter().Sub(now) > r.Before {
+		return "", nil
+	}
+	name := fmt.Sprintf("%s %s", a.options.CAName, now.UTC().Format("2006-01-02T15:04Z"))
+	// Valid from now, and for CATTL from the time the rotation runs at (the
+	// same moment, except in tests that move the clock).
+	notBefore := time.Now()
+	if now.Before(notBefore) {
+		notBefore = now
+	}
+	certPEM, keyPEM, err := newCA(name, []netip.Prefix{a.options.Network}, notBefore, now.Add(a.options.CATTL))
+	if err != nil {
+		return "", err
+	}
+	cas = append(cas, CA{Cert: certPEM, Key: keyPEM, ActivateAt: now.Add(r.Stage)})
+	return rotateStaged, a.save(cas)
+}
+
+// inUse reports whether an unexpired certificate from the CA with this
+// fingerprint is still out there. A lease from before leases recorded their
+// issuer counts as from any CA.
+func (a *authority) inUse(print string, now time.Time) bool {
+	for _, l := range a.leases {
+		if (l.Issuer == print || l.Issuer == "") && l.NotAfter.After(now) {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *authority) save(cas []CA) error {
+	if err := a.options.Store.SaveCAs(cas); err != nil {
+		return fmt.Errorf("nebula authority: save ca: %w", err)
+	}
+	return a.use(cas)
+}
+
+// rotation describes a rotation in progress, for inspection.
+func (a *authority) rotation(now time.Time) map[string]string {
+	m := map[string]string{"ca_signing": a.prints[0], "ca_trusted": fmt.Sprintf("%d", len(a.cas))}
+	for i, c := range a.cas {
+		if i > 0 && c.ActivateAt.IsZero() == false {
+			m["ca_staged_signs_at"] = c.ActivateAt.Format(time.RFC3339)
+		}
+	}
+	old := 0
+	for _, l := range a.leases {
+		if l.Issuer != a.prints[0] && l.NotAfter.After(now) {
+			old++
+		}
+	}
+	m["certs_from_old_ca"] = fmt.Sprintf("%d", old)
+	return m
 }

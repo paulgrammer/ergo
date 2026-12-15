@@ -6,6 +6,7 @@ import (
 
 	"ergo.services/ergo/act"
 	"ergo.services/ergo/gen"
+	"github.com/slackhq/nebula/cert"
 )
 
 // enroller obtains this node's credentials from a signer, renews them before
@@ -288,6 +289,25 @@ func (e *enroller) watch() {
 func (e *enroller) updateMembership(m Membership) {
 	e.membership = &m
 	e.toTunnel(messageMembership{membership: m})
+
+	// The signer rotated its CA: get a certificate from the new one now,
+	// rather than at the next renewal. The trust bundle above already holds
+	// both CAs, so peers accept either certificate meanwhile.
+	if e.enrolled && e.retrying == false && m.Signing != "" {
+		if issuer := certIssuer(e.creds.Cert); issuer != "" && issuer != m.Signing {
+			e.Log().Info("nebula enroller: %s signs with a new ca, renewing", e.signer)
+			e.enroll(true)
+		}
+	}
+}
+
+// certIssuer is the fingerprint of the CA that signed a certificate.
+func certIssuer(certPEM []byte) string {
+	c, _, err := cert.UnmarshalCertificateFromPEM(certPEM)
+	if err != nil {
+		return ""
+	}
+	return c.Issuer()
 }
 
 func (e *enroller) toTunnel(message any) {

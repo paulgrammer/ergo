@@ -19,6 +19,12 @@ import (
 // NewCA creates a self-signed CA allowed to sign hosts within networks, valid
 // for ttl. It returns the certificate and the signing key, both PEM.
 func NewCA(name string, networks []netip.Prefix, ttl time.Duration) (certPEM, keyPEM []byte, err error) {
+	now := time.Now()
+	return newCA(name, networks, now, now.Add(ttl))
+}
+
+// newCA is NewCA valid over a given period.
+func newCA(name string, networks []netip.Prefix, notBefore, notAfter time.Time) (certPEM, keyPEM []byte, err error) {
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		return nil, nil, fmt.Errorf("nebula: generate ca key: %w", err)
@@ -27,13 +33,12 @@ func NewCA(name string, networks []netip.Prefix, ttl time.Duration) (certPEM, ke
 	for i, n := range networks {
 		masked[i] = n.Masked()
 	}
-	now := time.Now()
 	tbs := &cert.TBSCertificate{
 		Version:   cert.Version2,
 		Name:      name,
 		Networks:  masked,
-		NotBefore: now,
-		NotAfter:  now.Add(ttl),
+		NotBefore: notBefore,
+		NotAfter:  notAfter,
 		PublicKey: pub,
 		IsCA:      true,
 		Curve:     cert.Curve_CURVE25519,

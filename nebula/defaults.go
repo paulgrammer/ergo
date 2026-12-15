@@ -28,6 +28,11 @@ const (
 	DefaultCATTL   = 10 * 365 * 24 * time.Hour
 	DefaultCertTTL = 30 * 24 * time.Hour
 
+	// Automatic CA rotation (AuthorityOptions.Rotation).
+	DefaultRotateBefore        = 90 * 24 * time.Hour
+	DefaultRotateStage         = 24 * time.Hour
+	DefaultRotateCheckInterval = time.Hour
+
 	// Name is the application name.
 	Name gen.Atom = "nebula"
 

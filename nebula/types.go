@@ -122,4 +122,7 @@ type Membership struct {
 	Trust       []byte
 	Lighthouses []Lighthouse
 	Members     []Member
+	// Signing is the fingerprint of the CA that signs now. A member whose
+	// certificate came from another CA renews: the signer rotated its CA.
+	Signing string
 }

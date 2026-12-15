@@ -186,6 +186,37 @@ type AuthorityOptions struct {
 	// Default: every node that reached the signer (it passed the Ergo cookie
 	// check) is accepted with the groups it asked for.
 	Authorize func(req EnrollRequest) (groups []string, err error)
+
+	// Rotation turns on automatic CA rotation. Off (nil) by default: the CA
+	// is used until it expires.
+	Rotation *CARotation
+}
+
+// CARotation rotates the signing CA before it expires, the way Nebula's guide
+// does it by hand (https://nebula.defined.net/docs/guides/rotating-certificate-authority/):
+//
+//  1. Stage: Before the signing CA expires, the signer creates a new CA with
+//     the same network and adds it to the trust bundle. Members reload Nebula
+//     in place with both CAs trusted.
+//  2. Promote: Stage later, the new CA starts signing. The membership names
+//     it, and every member's enroller re-enrolls at once for a certificate
+//     from it.
+//  3. Retire: once no unexpired certificate from the old CA is out there,
+//     the old CA leaves the trust bundle, and members reload again.
+//
+// The progress is kept in the Store, so a signer restarted halfway resumes.
+// Members that have a configured PKI instead of enrollment aren't covered.
+type CARotation struct {
+	// Before is how long before the signing CA expires a rotation starts.
+	// It must leave time to stage and to renew every certificate: more than
+	// Stage + CertTTL. Default: DefaultRotateBefore.
+	Before time.Duration
+	// Stage is how long a new CA is trusted before it signs, so members that
+	// are offline or slow pick it up first. Default: DefaultRotateStage.
+	Stage time.Duration
+	// CheckInterval is how often the signer checks. Default:
+	// DefaultRotateCheckInterval.
+	CheckInterval time.Duration
 }
 
 // Firewall is the Nebula firewall. Rules are allow rules; everything else is
@@ -282,6 +313,19 @@ func applyDefaults(o Options) Options {
 		if a.CertTTL <= 0 {
 			a.CertTTL = DefaultCertTTL
 		}
+		if a.Rotation != nil {
+			r := *a.Rotation
+			if r.Before <= 0 {
+				r.Before = DefaultRotateBefore
+			}
+			if r.Stage <= 0 {
+				r.Stage = DefaultRotateStage
+			}
+			if r.CheckInterval <= 0 {
+				r.CheckInterval = DefaultRotateCheckInterval
+			}
+			a.Rotation = &r
+		}
 		o.Authority = &a
 	}
 
@@ -304,6 +348,17 @@ func validate(o Options) error {
 	}
 	if o.Authority != nil && o.Authority.Network.IsValid() == false {
 		return errors.New("nebula: Authority.Network is required")
+	}
+	if a := o.Authority; a != nil && a.Rotation != nil {
+		r := a.Rotation
+		if r.Before <= r.Stage+a.CertTTL {
+			return fmt.Errorf("nebula: Rotation.Before (%s) must be more than Rotation.Stage + CertTTL (%s): "+
+				"every certificate has to be renewed from the new CA before the old one expires", r.Before, r.Stage+a.CertTTL)
+		}
+		if r.Before >= a.CATTL {
+			return fmt.Errorf("nebula: Rotation.Before (%s) must be less than CATTL (%s), "+
+				"or a new CA would be due for rotation right away", r.Before, a.CATTL)
+		}
 	}
 	for _, lh := range o.Lighthouses {
 		if lh.Addr == "" || len(lh.Underlay) == 0 {

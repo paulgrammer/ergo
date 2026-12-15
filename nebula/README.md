@@ -164,23 +164,56 @@ All three run under `nebula_sup` (one-for-one, transient restarts). The applicat
 | CertTTL / CATTL | 30 days / 10 years | Certificate lifetimes |
 | Lighthouses / Reserved | none | Lighthouses with a `Node` get their `Addr` reserved |
 | Authorize | accept, with the requested groups | Decide who may enroll and with which groups |
+| Rotation | off | Opt-in automatic CA rotation (see below) |
+
+### CA rotation
+
+Set `Rotation` and the signer rotates its CA before it expires, following Nebula's [rotation guide](https://nebula.defined.net/docs/guides/rotating-certificate-authority/), without dropping a tunnel:
+
+```go
+Authority: &nebula.AuthorityOptions{
+    Network:  netip.MustParsePrefix("10.42.0.0/16"),
+    Store:    store,
+    Rotation: &nebula.CARotation{}, // the defaults below
+},
+```
+
+| CARotation | Default | Description |
+|---|---|---|
+| Before | 90 days | Start a rotation this long before the signing CA expires. Must be more than `Stage + CertTTL` and less than `CATTL`. |
+| Stage | 24 hours | How long the new CA is only trusted before it signs, so every member has it in its trust bundle first |
+| CheckInterval | 1 hour | How often the signer checks for the next step |
+
+The steps:
+
+1. **Stage:** a new CA is created and added to the trust bundle. Members pick it up from the membership event and reload. The old CA still signs.
+2. **Promote:** after `Stage`, the new CA signs. Members whose certificate came from the old CA renew right away.
+3. **Retire:** once no lease from the old CA is still valid, and `Stage` has passed since the promotion so every tunnel has re-handshaked with the new certificates, the old CA leaves the trust bundle.
+
+Each step is saved in the store, so a restarted signer carries on where it was. Inspect the signer for `ca_signing`, `ca_trusted`, `ca_staged_signs_at` and `certs_from_old_ca`.
 
 ## Notes and limits
 
 - **Who may enroll:** anyone who passes the Ergo cookie check. Use TLS and a strong cookie on the signer's acceptor, and use `Authorize` to restrict names and groups.
 - **Several signers** need a shared `Store` (a database, etcd) and must not allocate addresses concurrently. The memory and file stores are for a single signer.
 - **Changed address:** a renewal normally reloads Nebula in place. If the signer hands out a different address - a signer that lost its leases, for example after a restart with the memory store - Nebula can't take it in place, so the data plane is restarted on the new address. Members see `MessageDown` then `MessageUp`. Give the signer a `NewFileStore` (or a shared store) to keep addresses stable.
-- **CA rotation:** the store holds a list of CAs (the first one signs) and all of them go into the trust bundle, but there's no rotation API yet.
+- **CA rotation** needs a persistent `Store`: with the memory store a restarted signer starts a new CA, and every member has to enroll again.
 - **Nebula v1.11** has a race between `Close` and `Read` in its disabled tun device. Stopping right after starting can leave a reader blocked, so a stop gives up waiting after 5s. Tests that run real Nebula instances are skipped under `-race`; the actor tests run on a fake data plane and do run under `-race`.
 
 ## Examples
 
-Both run with Docker Compose, on networks that can't reach each other, and start without any certificates. They live in [`examples/`](examples), one Go module that uses this one.
+They run with Docker Compose, on networks that can't reach each other, and start without any certificates. They live in [`examples/`](examples), one Go module that uses this one.
 
 - [`examples/ping`](examples/ping): the smallest setup. A hub and two members, `alice` and `bob`, each calling the other's `pong` process over Nebula every few seconds, and logging whether the path is direct or relayed.
 
   ```bash
   cd examples/ping && docker compose up --build
+  ```
+
+- [`examples/managed`](examples/managed): a managed Nebula network, nothing else. A controller runs the network - enrollment, renewal, CA rotation, lighthouse and relay - with a status API, and hosts just join and get a `nebula1` interface any program can use. Set to rotate the CA every few minutes so you can watch it.
+
+  ```bash
+  cd examples/managed && docker compose up --build
   ```
 
 - [`examples/videoplatform`](examples/videoplatform): a live and VOD encoding and packaging platform. An api node schedules jobs on transcoders (ffmpeg) and packagers (Shaka Packager); the stream, the files and the Ergo calls between them all go over Nebula. Outputs are HLS and DASH, with a web player.

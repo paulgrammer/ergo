@@ -18,6 +18,11 @@ import (
 type CA struct {
 	Cert []byte
 	Key  []byte
+	// ActivateAt is set on a CA staged by a rotation: trusted, but signing
+	// only from then on.
+	ActivateAt time.Time `json:",omitzero"`
+	// SigningSince is when a rotation promoted the CA to signing.
+	SigningSince time.Time `json:",omitzero"`
 }
 
 // Lease records the Nebula address issued to a node, so it keeps the same
@@ -28,6 +33,8 @@ type Lease struct {
 	Groups   []string  `json:"groups,omitempty"`
 	ErgoPort uint16    `json:"ergo_port,omitempty"`
 	NotAfter time.Time `json:"not_after"`
+	// Issuer is the fingerprint of the CA that signed the certificate.
+	Issuer string `json:"issuer,omitempty"`
 }
 
 // Store persists the Authority state. The Authority only uses it from the
