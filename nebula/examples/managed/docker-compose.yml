@@ -1,0 +1,57 @@
+# A managed Nebula network: a controller that runs it, and hosts on networks
+# that can't reach each other, which just join. The hosts get a nebula1
+# interface any program can use.
+#
+# The CA lives 10 minutes and certificates 2, so you can watch renewals and a
+# full CA rotation within minutes. Drop the -ca-ttl/-cert-ttl/-rotate-* flags
+# for the defaults (10-year CA, 30-day certificates, rotation 90 days ahead).
+name: nebula-managed
+
+x-node: &node
+  build:
+    context: ../..
+    dockerfile: examples/managed/Dockerfile
+  image: nebula-managed
+
+x-host: &host
+  <<: *node
+  entrypoint: ["sh", "-c", "ip route add unreachable $$UNREACHABLE && exec managed \"$$@\"", "--"]
+  # Nebula's tun device.
+  cap_add: [NET_ADMIN]
+  devices: ["/dev/net/tun:/dev/net/tun"]
+  depends_on: [controller]
+
+services:
+  controller:
+    <<: *node
+    hostname: controller
+    command: ["-role", "controller", "-ca-ttl", "10m", "-cert-ttl", "2m",
+              "-rotate-before", "6m", "-rotate-stage", "1m", "-rotate-check", "5s"]
+    networks: [office, cloud]
+    # CAs and address leases survive restarts: hosts keep their addresses.
+    volumes: ["controller-data:/var/lib/nebula"]
+    # The status API: http://localhost:8095/status (STATUS_PORT=... to change)
+    ports: ["${STATUS_PORT:-8095}:8095"]
+
+  laptop:
+    <<: *host
+    hostname: laptop
+    command: ["-role", "host", "-groups", "dev"]
+    environment: { UNREACHABLE: 10.221.0.0/24 }
+    networks: [office]
+
+  server:
+    <<: *host
+    hostname: server
+    command: ["-role", "host", "-groups", "prod"]
+    environment: { UNREACHABLE: 10.220.0.0/24 }
+    networks: [cloud]
+
+volumes:
+  controller-data:
+
+networks:
+  office:
+    ipam: { config: [{ subnet: 10.220.0.0/24 }] }
+  cloud:
+    ipam: { config: [{ subnet: 10.221.0.0/24 }] }
