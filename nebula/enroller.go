@@ -1,0 +1,298 @@
+package nebula
+
+import (
+	"fmt"
+	"time"
+
+	"ergo.services/ergo/act"
+	"ergo.services/ergo/gen"
+)
+
+// enroller obtains this node's credentials from a signer, renews them before
+// they expire, and watches the signer's membership event. It hands everything
+// to the tunnel actor, which applies it to Nebula in place.
+//
+// Renewal has two triggers: a one-shot timer at the renewal time, and a
+// periodic check against the wall clock (an interval timer, or a cron job with
+// RenewCheckSpec). The timer is precise; the check catches a timer that fired
+// late because the host was suspended.
+type enroller struct {
+	act.Actor
+
+	options    Enrollment
+	plane      plane
+	signer     gen.Atom // the signer that issued the current credentials
+	enrolled   bool
+	creds      Credentials
+	membership *Membership
+	watching   bool
+	renewAt    time.Time
+	renewal    gen.CancelFunc
+	retrying   bool // an enrollment retry is pending
+	cronJob    bool
+	renewals   uint64
+	lateRenews uint64
+	failures   uint64
+}
+
+func factoryEnroller() gen.ProcessBehavior {
+	return &enroller{}
+}
+
+func (e *enroller) Init(args ...any) error {
+	if len(args) < 2 {
+		return fmt.Errorf("nebula enroller: expected 2 args (enrollment, plane), got %d", len(args))
+	}
+	options, ok := args[0].(Enrollment)
+	if ok == false {
+		return fmt.Errorf("nebula enroller: args[0] is not nebula.Enrollment")
+	}
+	p, ok := args[1].(plane)
+	if ok == false {
+		return fmt.Errorf("nebula enroller: args[1] is not the data plane")
+	}
+	e.options = options
+	e.plane = p
+	if e.options.now == nil {
+		e.options.now = time.Now
+	}
+
+	if e.options.RenewCheckSpec != "" {
+		job := gen.CronJob{
+			Name:   CronJobRenewCheck,
+			Spec:   e.options.RenewCheckSpec,
+			Action: gen.CreateCronActionMessage(nameEnroller, gen.MessagePriorityNormal),
+		}
+		if err := e.Node().Cron().AddJob(job); err != nil {
+			return fmt.Errorf("nebula enroller: renewal check cron job %q: %w", e.options.RenewCheckSpec, err)
+		}
+		e.cronJob = true
+	} else {
+		e.SendAfter(e.PID(), messageRenewCheck{}, e.options.RenewCheckInterval)
+	}
+
+	// Enroll from the mailbox, not here: the signer may be this node's own
+	// signer, or a remote one that takes a while to answer.
+	return e.Send(e.PID(), messageEnroll{})
+}
+
+func (e *enroller) HandleMessage(from gen.PID, message any) error {
+	switch m := message.(type) {
+	case messageEnroll:
+		e.retrying = false
+		e.enroll(m.renew)
+
+	case messageRenewCheck:
+		e.checkRenewal()
+		e.SendAfter(e.PID(), messageRenewCheck{}, e.options.RenewCheckInterval)
+
+	case gen.MessageCron:
+		if m.Job == CronJobRenewCheck {
+			e.checkRenewal()
+		}
+
+	case messageWatch:
+		e.watch()
+
+	case messageTunnelStarted:
+		// A restarted tunnel lost what it had; hand it over again.
+		if e.enrolled {
+			e.toTunnel(messageCredentials{credentials: e.creds})
+		}
+		if e.membership != nil {
+			e.toTunnel(messageMembership{membership: *e.membership})
+		}
+
+	case gen.MessageDownEvent:
+		// The signer we watch went away (node down or application stopped).
+		// Keep Nebula as it is and watch again once it is back.
+		e.watching = false
+		e.Log().Warning("nebula enroller: lost membership updates from %s: %s", m.Event.Node, m.Reason)
+		e.SendAfter(e.PID(), messageWatch{}, e.options.RetryInterval)
+	}
+	return nil
+}
+
+func (e *enroller) HandleEvent(message gen.MessageEvent) error {
+	if m, ok := message.Message.(Membership); ok {
+		e.updateMembership(m)
+	}
+	return nil
+}
+
+func (e *enroller) HandleInspect(from gen.PID, item ...string) map[string]string {
+	return map[string]string{
+		"signer":    string(e.signer),
+		"enrolled":  fmt.Sprintf("%t", e.enrolled),
+		"addr":      e.creds.Addr,
+		"not_after": e.creds.NotAfter.Format(time.RFC3339),
+		"watching":  fmt.Sprintf("%t", e.watching),
+		"renew_at":  e.renewAt.Format(time.RFC3339),
+		"renewals":  fmt.Sprintf("%d", e.renewals),
+		"late":      fmt.Sprintf("%d", e.lateRenews),
+		"failures":  fmt.Sprintf("%d", e.failures),
+	}
+}
+
+func (e *enroller) Terminate(reason error) {
+	if e.renewal != nil {
+		e.renewal()
+	}
+	if e.cronJob {
+		// Cron jobs belong to the node and would outlive this process.
+		if err := e.Node().Cron().RemoveJob(CronJobRenewCheck); err != nil {
+			e.Log().Warning("nebula enroller: remove cron job %s: %s", CronJobRenewCheck, err)
+		}
+	}
+}
+
+const lateRenewalGrace = time.Second
+
+// checkRenewal renews now if the wall clock says the renewal is due but the
+// timer has not fired: the host was suspended (or the VM paused) and the
+// timer's clock stood still.
+func (e *enroller) checkRenewal() {
+	if e.enrolled == false || e.retrying || e.renewAt.IsZero() {
+		return
+	}
+	now := e.options.now()
+	// The grace keeps a check that lands as the timer fires from renewing twice.
+	if now.Before(e.renewAt.Add(lateRenewalGrace)) {
+		return
+	}
+	e.lateRenews++
+	if now.After(e.creds.NotAfter) {
+		e.Log().Warning("nebula enroller: certificate expired at %s and was not renewed (host suspended?), renewing now",
+			e.creds.NotAfter.Format(time.RFC3339))
+	} else {
+		e.Log().Warning("nebula enroller: renewal was due at %s and has not happened (host suspended?), renewing now",
+			e.renewAt.Format(time.RFC3339))
+	}
+	e.enroll(true)
+}
+
+func (e *enroller) enroll(renew bool) {
+	key, err := e.plane.publicKey()
+	if err != nil {
+		e.retry(fmt.Errorf("public key: %w", err), renew)
+		return
+	}
+	req := EnrollRequest{
+		Node:      e.Node().Name(),
+		PublicKey: key,
+		Groups:    e.options.Groups,
+		ErgoPort:  e.options.ErgoPort,
+	}
+
+	// Prefer the signer that enrolled us; it already knows this node.
+	signers := e.options.Signers
+	if e.signer != "" {
+		signers = append([]gen.Atom{e.signer}, signers...)
+	}
+	var lastErr error
+	for _, s := range signers {
+		v, err := e.Call(gen.ProcessID{Name: nameSigner, Node: s}, req)
+		if err != nil {
+			lastErr = fmt.Errorf("%s: %w", s, err)
+			continue
+		}
+		resp, ok := v.(EnrollResponse)
+		if ok == false {
+			lastErr = fmt.Errorf("%s: unexpected reply %T", s, v)
+			continue
+		}
+		if resp.Error != "" {
+			lastErr = fmt.Errorf("%s: %s", s, resp.Error)
+			continue
+		}
+		e.accept(s, resp.Credentials, renew)
+		return
+	}
+	e.retry(lastErr, renew)
+}
+
+func (e *enroller) accept(signer gen.Atom, creds Credentials, renew bool) {
+	if e.signer != signer {
+		e.watching = false
+	}
+	e.signer = signer
+	e.enrolled = true
+	e.creds = creds
+	if renew {
+		e.renewals++
+	}
+	e.Log().Info("nebula enroller: enrolled with %s as %s, valid until %s",
+		signer, creds.Addr, creds.NotAfter.Format("2006-01-02 15:04"))
+
+	e.toTunnel(messageCredentials{credentials: creds})
+	e.scheduleRenewal()
+	if e.watching == false {
+		e.watch()
+	}
+}
+
+func (e *enroller) retry(err error, renew bool) {
+	e.failures++
+	e.retrying = true
+	e.Log().Warning("nebula enroller: enrollment failed, retrying in %s: %s", e.options.RetryInterval, err)
+	e.SendAfter(e.PID(), messageEnroll{renew: renew}, e.options.RetryInterval)
+}
+
+// scheduleRenewal renews ahead of expiry: RenewBefore if set, otherwise once
+// two thirds of the lifetime have passed.
+func (e *enroller) scheduleRenewal() {
+	if e.renewal != nil {
+		e.renewal()
+		e.renewal = nil
+	}
+	if e.creds.NotAfter.IsZero() {
+		return
+	}
+	before := e.options.RenewBefore
+	if before <= 0 {
+		before = e.creds.NotAfter.Sub(e.creds.NotBefore) / 3
+	}
+	e.renewAt = e.creds.NotAfter.Add(-before)
+	in := e.renewAt.Sub(e.options.now())
+	if in < time.Second {
+		in = time.Second
+	}
+	cancel, err := e.SendAfter(e.PID(), messageEnroll{renew: true}, in)
+	if err != nil {
+		e.Log().Error("nebula enroller: schedule renewal: %s", err)
+		return
+	}
+	e.renewal = cancel
+}
+
+// watch subscribes to the issuing signer's membership event. The buffered
+// latest membership comes back right away.
+func (e *enroller) watch() {
+	if e.watching || e.signer == "" {
+		return
+	}
+	events, err := e.MonitorEvent(gen.Event{Name: MembershipEvent, Node: e.signer})
+	if err != nil {
+		e.Log().Warning("nebula enroller: watch %s: %s", e.signer, err)
+		e.SendAfter(e.PID(), messageWatch{}, e.options.RetryInterval)
+		return
+	}
+	e.watching = true
+	if len(events) > 0 {
+		if m, ok := events[len(events)-1].Message.(Membership); ok {
+			e.updateMembership(m)
+		}
+	}
+}
+
+func (e *enroller) updateMembership(m Membership) {
+	e.membership = &m
+	e.toTunnel(messageMembership{membership: m})
+}
+
+func (e *enroller) toTunnel(message any) {
+	if err := e.Send(nameTunnel, message); err != nil {
+		// The tunnel is restarting; it asks for this again once it is up.
+		e.Log().Warning("nebula enroller: hand %T to tunnel: %s", message, err)
+	}
+}

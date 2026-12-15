@@ -1,0 +1,191 @@
+# Nebula Application
+
+Ergo nodes talk over direct TCP connections. Ergo has no mesh networking and no multi-hop routing; its proxy routes are not implemented yet. So two nodes on different networks, behind NAT, or in different clouds cannot reach each other. Media and other non-Ergo traffic between them has the same problem.
+
+This application embeds [Nebula](https://github.com/slackhq/nebula) **in the node process** and plugs it into Ergo. You don't need a nebula binary, a config file or a sidecar:
+
+- **Enrollment over Ergo.** A *signer* node issues certificates and Nebula addresses, so nodes start with no PKI at all. Each node generates its private key itself and only sends the public key, so the key never leaves the node. A node can only enroll under its own Ergo node name, which the signer checks against the authenticated connection.
+- **Renewal in place.** Certificates are renewed before they expire and applied without dropping tunnels.
+- **Membership.** The signer publishes the trust bundle, the lighthouses and the members as an event. Members apply changes as they arrive.
+- **Ergo over Nebula.** With `RouteMembers`, every member gets a static route to every other member's Nebula address, so Ergo connections between members run inside Nebula.
+- **State as an event.** Actors can `Monitor` or `Link` to Nebula and get `MessageUp` and `MessageDown`.
+
+## Installation
+
+```bash
+go get github.com/paulgrammer/ergo/nebula
+```
+
+## Starting
+
+With enrollment, a cluster has one **hub** that every node can reach over the underlay (the real network), and any number of **members** that need no certificates at all.
+
+Load and start the Nebula application on your **hub** node. It runs the signer, and is also the lighthouse and relay:
+
+```go
+import (
+    "net/netip"
+
+    "ergo.services/ergo"
+    "ergo.services/ergo/gen"
+    "github.com/paulgrammer/ergo/nebula"
+)
+
+func main() {
+    store, _ := nebula.NewFileStore("/var/lib/nebula") // keeps the CA and the address leases
+
+    options := gen.NodeOptions{
+        Applications: []gen.ApplicationBehavior{
+            nebula.CreateApp(nebula.Options{
+                AmLighthouse: true,
+                AmRelay:      true,
+                TunDisabled:  true, // a lighthouse and relay needs no tun device, so no privileges
+                Authority: &nebula.AuthorityOptions{
+                    Network: netip.MustParsePrefix("100.64.0.0/24"),
+                    Store:   store,
+                    Lighthouses: []nebula.Lighthouse{{
+                        Node: "hub@hub", Addr: "100.64.0.1", Underlay: []string{"hub.example.com:4242"},
+                    }},
+                },
+                // The hub enrolls with itself.
+                Enrollment: &nebula.Enrollment{Signers: []gen.Atom{"hub@hub"}},
+            }),
+        },
+    }
+    options.Network.Acceptors = []gen.AcceptorOptions{{Host: "0.0.0.0", Port: gen.DefaultPort}}
+
+    node, _ := ergo.StartNode("hub@hub", options)
+    node.Wait()
+}
+```
+
+Load and start the Nebula application on every **member** node, a worker for example. No certificates are configured: the member generates its key, enrolls with the hub and brings Nebula up:
+
+```go
+func main() {
+    options := gen.NodeOptions{
+        Applications: []gen.ApplicationBehavior{
+            nebula.CreateApp(nebula.Options{
+                Enrollment: &nebula.Enrollment{
+                    Signers:      []gen.Atom{"hub@hub"},
+                    Groups:       []string{"worker"}, // shown in the membership; usable in firewall rules
+                    RouteMembers: true,               // Ergo to the other members goes over Nebula
+                },
+            }),
+            // your applications
+        },
+    }
+    // Every interface: other members reach this node on its Nebula address.
+    options.Network.Acceptors = []gen.AcceptorOptions{{Host: "0.0.0.0", Port: gen.DefaultPort}}
+
+    node, _ := ergo.StartNode("worker1@host1", options)
+
+    // Enrollment goes over the underlay, before Nebula is up.
+    hub := gen.NetworkRoute{Route: gen.Route{Host: "hub.example.com", Port: gen.DefaultPort}}
+    node.Network().AddRoute("^hub@hub$", hub, 10)
+
+    node.Wait()
+}
+```
+
+From then on, an Ergo call from one member to another - `process.Call(gen.ProcessID{Name: "pong", Node: "worker2@host2"}, ...)` - travels inside Nebula, relayed by the hub when the members can't reach each other directly. A member runs Nebula with a tun device, so it needs `CAP_NET_ADMIN` (in a container: `cap_add: [NET_ADMIN]` and `/dev/net/tun`).
+
+Members must reach the signer **over the underlay**, through a static route as above or a registrar, because Nebula isn't up until they have enrolled. Signers are never routed over Nebula, so renewing a certificate never depends on the tunnels that certificate keeps alive.
+
+### With configured certificates
+
+```go
+nebula.CreateApp(nebula.Options{
+    CAFile: "ca.crt", CertFile: "host.crt", KeyFile: "host.key",
+    Lighthouses: []nebula.Lighthouse{{Addr: "100.64.0.1", Underlay: []string{"hub.example.com:4242"}}},
+    Routes:      []nebula.Route{{Match: "packager@.*", Host: "100.64.0.3"}},
+})
+```
+
+`nebula.NewCA` and `nebula.SignHost` create these files. `nebula.Reload` re-reads them after you rotate them.
+
+## Using from actors
+
+```go
+func (a *MyActor) Init(args ...any) error {
+    info, err := nebula.Monitor(a) // current state + MessageUp/MessageDown from now on
+    ...
+}
+
+func (a *MyActor) HandleEvent(ev gen.MessageEvent) error {
+    switch m := ev.Message.(type) {
+    case nebula.MessageUp:
+        // m.Info.Addrs: this node's Nebula addresses
+    case nebula.MessageDown:
+    }
+    return nil
+}
+```
+
+```go
+nebula.GetInfo(process)          // this node's Info (name, addresses, groups, state)
+nebula.Lookup(process, node)     // another node's Info, over Ergo
+nebula.Peers(process)            // current tunnels: direct (underlay address) or relayed
+nebula.Reload(process)           // re-read configured PKI files
+nebula.Monitor(process) / Link   // subscribe to the state event
+```
+
+## Processes
+
+| Process | Runs when | What it does |
+|---|---|---|
+| `nebula_signer` | `Options.Authority` is set | Serves `EnrollRequest` over Ergo. Rejects a node enrolling under another node's name. Allocates and leases addresses, and signs the node's public key. Publishes `Membership` to the `nebula_membership` event (buffered, so new subscribers get the current value). |
+| `nebula_tunnel` | always | Runs embedded Nebula with its config built in memory. Applies credentials and membership in place. Installs and removes Ergo routes. Publishes `MessageUp`/`MessageDown` to the `nebula` event. If Nebula exits, the supervisor restarts it. |
+| `nebula_enroller` | `Options.Enrollment` is set | Enrolls with the first signer that answers, retrying on failure. Renews ahead of expiry (`RenewBefore`, default a third of the certificate lifetime). Go timers stop while the host is suspended, so a wall-clock check also runs every `RenewCheckInterval` (10m) and renews at once if the renewal point has passed. Set `RenewCheckSpec` to run that check as a node cron job named `nebula_renew_check` instead. The job is removed when the application stops. Monitors the signer's membership event and watches again if the signer goes away. |
+
+All three run under `nebula_sup` (one-for-one, transient restarts). The application is permanent: if Nebula can't be kept up, the node stops.
+
+## Options
+
+| Option | Default | Description |
+|---|---|---|
+| CA/Cert/Key (or *File) | none | Configured PKI. Inline PEM wins over files. Use either this or Enrollment. |
+| Enrollment | none | Get the certificate from a signer: `Signers`, `Groups`, `ErgoPort`, `RouteMembers`, `RetryInterval` (3s), `RenewBefore` (a third of the lifetime), `RenewCheckInterval` (10m), `RenewCheckSpec` (cron spec, replaces the interval check) |
+| Authority | none | Make this node a signer (see below) |
+| Routes | none | Static Ergo routes over Nebula |
+| Lighthouses | from signer | Lighthouses a member pins |
+| AmLighthouse / AmRelay | false | Lighthouse and relay roles |
+| AdvertiseAddrs | none | Extra underlay addresses to announce (port forwarding) |
+| ListenHost / ListenPort | 0.0.0.0 / random (4242 for a lighthouse) | UDP socket |
+| Relays / DisableRelays | the lighthouses / false | Fallback when hole punching fails |
+| TunDisabled / TunDevice / MTU | false / Nebula's / 1300 | A tun device needs `CAP_NET_ADMIN` (and `/dev/net/tun` in a container) |
+| Firewall | `AllowAll()` | Nebula firewall rules (`Group`, `Groups`, `Host`, `CIDR`) |
+| Logger | stderr, warnings | Nebula's own logs |
+
+| AuthorityOptions | Default | Description |
+|---|---|---|
+| Network | required | Network addresses are issued from |
+| Store | in memory | CA and address leases. Use `NewFileStore(dir)` so a restarted signer keeps them. |
+| CertTTL / CATTL | 30 days / 10 years | Certificate lifetimes |
+| Lighthouses / Reserved | none | Lighthouses with a `Node` get their `Addr` reserved |
+| Authorize | accept, with the requested groups | Decide who may enroll and with which groups |
+
+## Notes and limits
+
+- **Who may enroll:** anyone who passes the Ergo cookie check. Use TLS and a strong cookie on the signer's acceptor, and use `Authorize` to restrict names and groups.
+- **Several signers** need a shared `Store` (a database, etcd) and must not allocate addresses concurrently. The memory and file stores are for a single signer.
+- **Changed address:** a renewal normally reloads Nebula in place. If the signer hands out a different address - a signer that lost its leases, for example after a restart with the memory store - Nebula can't take it in place, so the data plane is restarted on the new address. Members see `MessageDown` then `MessageUp`. Give the signer a `NewFileStore` (or a shared store) to keep addresses stable.
+- **CA rotation:** the store holds a list of CAs (the first one signs) and all of them go into the trust bundle, but there's no rotation API yet.
+- **Nebula v1.11** has a race between `Close` and `Read` in its disabled tun device. Stopping right after starting can leave a reader blocked, so a stop gives up waiting after 5s. Tests that run real Nebula instances are skipped under `-race`; the actor tests run on a fake data plane and do run under `-race`.
+
+## Examples
+
+Both run with Docker Compose, on networks that can't reach each other, and start without any certificates. They live in [`examples/`](examples), one Go module that uses this one.
+
+- [`examples/ping`](examples/ping): the smallest setup. A hub and two members, `alice` and `bob`, each calling the other's `pong` process over Nebula every few seconds, and logging whether the path is direct or relayed.
+
+  ```bash
+  cd examples/ping && docker compose up --build
+  ```
+
+- [`examples/videoplatform`](examples/videoplatform): a live and VOD encoding and packaging platform. An api node schedules jobs on transcoders (ffmpeg) and packagers (Shaka Packager); the stream, the files and the Ergo calls between them all go over Nebula. Outputs are HLS and DASH, with a web player.
+
+  ```bash
+  cd examples/videoplatform && docker compose up --build
+  ```
+
