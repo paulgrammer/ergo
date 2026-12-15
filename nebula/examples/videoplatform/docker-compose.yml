@@ -1,0 +1,80 @@
+# A distributed video platform on four hosts, three of them on networks that
+# cannot route to each other:
+#
+#   net_a: transcoder, hub     net_b: packager, hub     net_c: api, hub
+#
+# The hub is the only host everybody reaches. It issues the Nebula
+# certificates (signer), and is the Nebula lighthouse and relay. The others
+# start with no certificates, enroll with the hub over Ergo, and then talk
+# over Nebula: Ergo calls between the api and the workers, the live MPEG-TS
+# stream from transcoder to packager, and the VOD files the packager fetches.
+name: nebula-videoplatform
+
+x-node: &node
+  build:
+    context: ../..
+    dockerfile: examples/videoplatform/Dockerfile
+  image: nebula-videoplatform
+  environment:
+    ERGO_COOKIE: "${ERGO_COOKIE:-nebula-example}"
+
+# Members run Nebula with a tun device: NET_ADMIN and /dev/net/tun. Docker
+# Desktop routes between bridge networks, so each one makes the other
+# networks unreachable - the setup is then what it claims, and Nebula relays
+# through the hub.
+x-member: &member
+  <<: *node
+  entrypoint: ["sh", "-c", "for n in $$UNREACHABLE; do ip route add unreachable $$n; done && exec node \"$$@\"", "--"]
+  cap_add: [NET_ADMIN]
+  devices: ["/dev/net/tun:/dev/net/tun"]
+  depends_on: [hub]
+
+services:
+  hub:
+    <<: *node
+    hostname: hub
+    command: ["-role", "hub"]
+    networks: [net_a, net_b, net_c]
+    # The hub runs Nebula without a tun device: it needs no privileges.
+
+  api:
+    <<: *member
+    hostname: api
+    command: ["-role", "api", "-api-url", "${API_URL:-http://localhost:8090}"]
+    environment:
+      ERGO_COOKIE: "${ERGO_COOKIE:-nebula-example}"
+      UNREACHABLE: "10.200.0.0/24 10.201.0.0/24"
+    networks: [net_c]
+    # The job API: http://localhost:8090/jobs, players at /play/<job>. The
+    # links jobs report use API_URL: set it to play from another machine.
+    ports: ["8090:8090"]
+
+  transcoder:
+    <<: *member
+    hostname: transcoder
+    command: ["-role", "transcoder"]
+    environment:
+      ERGO_COOKIE: "${ERGO_COOKIE:-nebula-example}"
+      UNREACHABLE: "10.201.0.0/24 10.202.0.0/24"
+    networks: [net_a]
+
+  packager:
+    <<: *member
+    hostname: packager
+    command: ["-role", "packager", "-public-url", "${PUBLIC_URL:-http://localhost:8080}"]
+    environment:
+      ERGO_COOKIE: "${ERGO_COOKIE:-nebula-example}"
+      UNREACHABLE: "10.200.0.0/24 10.202.0.0/24"
+    networks: [net_b]
+    # The packaged output: http://localhost:8080/<job>/manifest.mpd (DASH)
+    # and http://localhost:8080/<job>/master.m3u8 (HLS). The URLs jobs report
+    # use PUBLIC_URL: set it to this host's address to play from elsewhere.
+    ports: ["8080:8080"]
+
+networks:
+  net_a:
+    ipam: { config: [{ subnet: 10.200.0.0/24 }] }
+  net_b:
+    ipam: { config: [{ subnet: 10.201.0.0/24 }] }
+  net_c:
+    ipam: { config: [{ subnet: 10.202.0.0/24 }] }

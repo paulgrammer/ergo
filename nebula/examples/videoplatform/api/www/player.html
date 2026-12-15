@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{.ID}}</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/shaka-player@4/dist/controls.css">
+<script src="https://cdn.jsdelivr.net/npm/shaka-player@4/dist/shaka-player.ui.js"></script>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.4 system-ui, sans-serif; background: #111; color: #ddd; }
+  main { max-width: 960px; margin: 24px auto; padding: 0 16px; }
+  h1 { font-size: 18px; margin: 0 0 4px; color: #fff; }
+  #status { color: #999; margin-bottom: 12px; min-height: 1.4em; }
+  #status.error { color: #f77; }
+  #container { width: 100%; aspect-ratio: 16 / 9; background: #000; }
+  video { width: 100%; height: 100%; }
+  .bar { display: flex; gap: 8px; align-items: center; margin: 12px 0; flex-wrap: wrap; }
+  button { background: #222; color: #ddd; border: 1px solid #444; border-radius: 4px; padding: 6px 14px; cursor: pointer; }
+  button[aria-pressed="true"] { background: #2d6cdf; border-color: #2d6cdf; color: #fff; }
+  code, textarea { font: 12px/1.4 ui-monospace, monospace; }
+  textarea { width: 100%; height: 56px; background: #1a1a1a; color: #ccc; border: 1px solid #333; border-radius: 4px; padding: 8px; resize: none; }
+  a { color: #8ab4ff; }
+  /* Embedded: the player and nothing else. */
+  body.embed main { max-width: none; margin: 0; padding: 0; }
+  body.embed #container { width: 100vw; height: 100vh; aspect-ratio: auto; }
+  body.embed .page { display: none; }
+</style>
+</head>
+<body class="{{if .Embed}}embed{{end}}">
+<main>
+  <div class="page">
+    <h1>{{.ID}}</h1>
+    <div id="status">Loading…</div>
+  </div>
+  <div id="container"><video id="video" autoplay muted playsinline></video></div>
+  <div class="page">
+    <div class="bar">
+      <button id="hls" aria-pressed="false">HLS</button>
+      <button id="dash" aria-pressed="false">DASH</button>
+      <span id="url"></span>
+    </div>
+    <p>Embed:</p>
+    <textarea id="embed" readonly></textarea>
+  </div>
+</main>
+<script>
+const id = {{.ID}};
+let format = {{.Format}};
+const embed = {{.Embed}};
+const status = document.getElementById("status");
+const video = document.getElementById("video");
+let player, job;
+
+function say(text, error) {
+  status.textContent = text;
+  status.className = error ? "error" : "";
+}
+
+function sourceFor(j, f) {
+  return f === "dash" ? j.manifest : j.playlist;
+}
+
+function embedCode() {
+  const src = location.origin + location.pathname + "?embed=1&format=" + format;
+  return '<iframe src="' + src + '" width="960" height="540" frameborder="0" allow="autoplay; fullscreen" allowfullscreen></iframe>';
+}
+
+async function fetchJob() {
+  const r = await fetch("/jobs/" + encodeURIComponent(id));
+  const body = await r.json();
+  if (r.ok === false) throw new Error(body.error || r.statusText);
+  return body;
+}
+
+// The playlists exist once a VOD job is ready or a live job is live.
+function playable(j) {
+  return j.manifest && (j.state === "ready" || j.state === "live");
+}
+
+async function waitForJob() {
+  for (;;) {
+    try {
+      job = await fetchJob();
+    } catch (e) {
+      say("Job " + id + ": " + e.message, true);
+      return false;
+    }
+    if (playable(job)) return true;
+    if (["failed", "stopped", "ended"].includes(job.state)) {
+      say(job.type + " job " + job.state + (job.error ? ": " + job.error : ""), true);
+      return false;
+    }
+    say(job.type + " job " + job.state + (job.error ? " (" + job.error + ")" : "") + ", waiting…");
+    await new Promise(r => setTimeout(r, 2000));
+  }
+}
+
+async function load(f) {
+  format = f;
+  document.getElementById("hls").setAttribute("aria-pressed", f === "hls");
+  document.getElementById("dash").setAttribute("aria-pressed", f === "dash");
+  document.getElementById("embed").value = embedCode();
+  const src = sourceFor(job, f);
+  document.getElementById("url").innerHTML = '<a href="' + src + '">' + src + "</a>";
+  const params = new URLSearchParams(location.search);
+  params.set("format", f);
+  history.replaceState(null, "", "?" + params);
+  try {
+    await player.load(src);
+    say(job.type + " · " + job.state + " · " + f.toUpperCase() +
+        (job.probe ? " · source " + job.probe.width + "x" + job.probe.height + " " + job.probe.codec : ""));
+  } catch (e) {
+    say(f.toUpperCase() + " failed: " + (e.message || "Shaka error " + e.code), true);
+  }
+}
+
+async function main() {
+  shaka.polyfill.installAll();
+  if (shaka.Player.isBrowserSupported() === false) {
+    say("This browser can't play adaptive streams.", true);
+    return;
+  }
+  player = new shaka.Player();
+  await player.attach(video);
+  const ui = new shaka.ui.Overlay(player, document.getElementById("container"), video);
+  ui.configure({ addBigPlayButton: false });
+  player.addEventListener("error", e => say("Playback error " + e.detail.code, true));
+
+  document.getElementById("hls").onclick = () => load("hls");
+  document.getElementById("dash").onclick = () => load("dash");
+  document.getElementById("embed").onclick = e => e.target.select();
+
+  if (await waitForJob()) await load(format);
+}
+
+document.addEventListener("DOMContentLoaded", main);
+</script>
+</body>
+</html>

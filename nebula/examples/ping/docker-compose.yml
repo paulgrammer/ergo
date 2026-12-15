@@ -1,0 +1,44 @@
+# A hub on both networks, and a member on each. The members can't reach each
+# other (each makes the other network unreachable), only the hub: their calls
+# go over Nebula, relayed by the hub.
+name: nebula-ping
+
+x-node: &node
+  build:
+    context: ../..
+    dockerfile: examples/ping/Dockerfile
+  image: nebula-ping
+
+x-member: &member
+  <<: *node
+  entrypoint: ["sh", "-c", "ip route add unreachable $$UNREACHABLE && exec ping-nebula \"$$@\"", "--"]
+  command: ["-role", "member"]
+  # Nebula's tun device.
+  cap_add: [NET_ADMIN]
+  devices: ["/dev/net/tun:/dev/net/tun"]
+  depends_on: [hub]
+
+services:
+  hub:
+    <<: *node
+    hostname: hub
+    command: ["-role", "hub"]
+    networks: [left, right]
+
+  alice:
+    <<: *member
+    hostname: alice
+    environment: { UNREACHABLE: 10.211.0.0/24 }
+    networks: [left]
+
+  bob:
+    <<: *member
+    hostname: bob
+    environment: { UNREACHABLE: 10.210.0.0/24 }
+    networks: [right]
+
+networks:
+  left:
+    ipam: { config: [{ subnet: 10.210.0.0/24 }] }
+  right:
+    ipam: { config: [{ subnet: 10.211.0.0/24 }] }
