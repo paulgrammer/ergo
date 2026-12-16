@@ -128,6 +128,16 @@ nebula.Lookup(process, node)     // another node's Info, over Ergo
 nebula.Peers(process)            // current tunnels: direct (underlay address) or relayed
 nebula.Reload(process)           // re-read configured PKI files
 nebula.Monitor(process) / Link   // subscribe to the state event
+nebula.MembershipOn(signer)      // the signer's membership event, for MonitorEvent
+nebula.MemberAddrs(message)      // members' Nebula addresses from a Membership
+```
+
+The last two give the [dns application](../dns) the hosts' overlay addresses, so programs reach each other over Nebula by name:
+
+```go
+dns.CreateApp(dns.Options{
+    Overlay: &dns.Overlay{Event: nebula.MembershipOn("controller@controller"), Addrs: nebula.MemberAddrs},
+})
 ```
 
 ## Processes

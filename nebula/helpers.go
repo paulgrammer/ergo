@@ -2,6 +2,7 @@ package nebula
 
 import (
 	"errors"
+	"net/netip"
 
 	"ergo.services/ergo/gen"
 )
@@ -101,4 +102,30 @@ func call(process gen.Process, to any, request any) (any, error) {
 		return nil, e
 	}
 	return v, nil
+}
+
+// MembershipOn is the event a signer node publishes Membership to, for
+// MonitorEvent on another node.
+func MembershipOn(signer gen.Atom) gen.Event {
+	return gen.Event{Name: MembershipEvent, Node: signer}
+}
+
+// MemberAddrs returns each member's Nebula address from a Membership, or nil
+// for any other message. Its signature needs nothing from this package, so
+// other applications take it as a plain function: the dns application's
+// Overlay.Addrs, for example.
+func MemberAddrs(message any) map[gen.Atom][]netip.Addr {
+	m, ok := message.(Membership)
+	if ok == false {
+		return nil
+	}
+	addrs := make(map[gen.Atom][]netip.Addr, len(m.Members))
+	for _, member := range m.Members {
+		prefix, err := netip.ParsePrefix(member.Addr)
+		if err != nil {
+			continue
+		}
+		addrs[member.Node] = append(addrs[member.Node], prefix.Addr())
+	}
+	return addrs
 }
