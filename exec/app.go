@@ -21,7 +21,7 @@ func (a *execApp) Load(args ...any) (gen.ApplicationSpec, error) {
 	if err := validate(a.options); err != nil {
 		return gen.ApplicationSpec{}, err
 	}
-	return gen.ApplicationSpec{
+	spec := gen.ApplicationSpec{
 		Name:        Name,
 		Description: "commands and shells for other nodes",
 		Version:     Version,
@@ -33,7 +33,11 @@ func (a *execApp) Load(args ...any) (gen.ApplicationSpec, error) {
 		Group: []gen.ApplicationMemberSpec{
 			{Name: nameSup, Factory: factorySup},
 		},
-	}, nil
+	}
+	if a.options.Radar {
+		spec.Depends.Applications = append(spec.Depends.Applications, "radar")
+	}
+	return spec, nil
 }
 
 type execSup struct {

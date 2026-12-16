@@ -127,6 +127,22 @@ The node that runs the commands decides:
 
 Each start and run is logged at info level with the caller and the command line. Refusals are logged as warnings. Ergo's Observer shows each session's command, caller, OS process ID and bytes in and out, and the manager's counts.
 
+## Health and metrics
+
+With `Radar: true`, exec reports to [radar](https://docs.ergo.services/extra-library/applications/radar), which serves them on `/metrics` with a `node` label. radar must run on the same node and be listed before exec:
+
+```go
+Applications: []gen.ApplicationBehavior{
+    radar.CreateApp(radar.Options{Port: 9090}),
+    exec.CreateApp(exec.Options{Radar: true, ...}),
+},
+```
+
+| Metric | Type | Labels |
+|---|---|---|
+| `exec_commands_total` | counter | `command`: its name, or `*` for a command line, script or shell. `result`: `ok`, `failed` (non-zero exit), `signaled`, `timed_out`, `denied`, `busy` (`MaxSessions` reached) or `error` (it didn't start) |
+| `exec_running` | gauge | `kind`: `session` or `run` |
+
 ## Processes
 
 | Process | Kind | What it does |
@@ -149,6 +165,7 @@ Each start and run is logged at info level with the caller and the command line.
 | `MaxOutput` | 1 MiB | What `Run` keeps of each stream; the rest is dropped and `Truncated` set |
 | `RunTimeout` | 1m | A `Run`'s time limit when neither the command nor the `Cmd` gives one. Sessions have no default limit |
 | `KillGrace` | 5s | Time between SIGTERM and SIGKILL |
+| `Radar` | false | Report metrics to the radar application |
 
 Commands run on Unix nodes (Linux, macOS, BSD). On other systems the application starts, but refuses to run commands.
 

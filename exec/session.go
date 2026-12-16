@@ -67,6 +67,13 @@ func (s *session) HandleMessage(from gen.PID, message any) error {
 		}
 		return nil
 	case messageDone:
+		if s.options.Radar {
+			r := result(m.code, m.signal, s.stopping == "timed out")
+			if m.err != nil {
+				r = "error"
+			}
+			countCommand(s, s.plan.metric, r)
+		}
 		if s.callerGone == false {
 			e := Exited{Session: s.PID(), Tag: s.plan.tag, Code: m.code, Signal: m.signal, Error: s.stopping}
 			if m.err != nil && e.Error == "" {

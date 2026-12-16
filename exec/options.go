@@ -49,6 +49,10 @@ type Options struct {
 	// KillGrace is how long a command has to exit between SIGTERM and
 	// SIGKILL. Default: DefaultKillGrace.
 	KillGrace time.Duration
+
+	// Radar reports the commands to the radar application (metrics on its
+	// /metrics), which must run on the node too, listed before exec.
+	Radar bool
 }
 
 // Command is a command other nodes run by name. They can't change it, only
@@ -168,6 +172,7 @@ func baseEnv() []string {
 // plan is a Cmd resolved against the Options: what to run, and how.
 type plan struct {
 	label   string // for logs and List
+	metric  string // the command label of metrics
 	argv    []string
 	dir     string
 	env     []string
@@ -211,7 +216,7 @@ func (o Options) resolve(c Cmd, node gen.Atom, local bool) (plan, error) {
 	if kinds != 1 {
 		return plan{}, errors.New("exec: give exactly one of Name, Argv, Script and Shell")
 	}
-	p := plan{dir: c.Dir, timeout: c.Timeout, tty: c.TTY, lines: c.Lines, tag: c.Tag, rows: c.Rows, cols: c.Cols, stdin: c.Stdin}
+	p := plan{metric: metricCommand(c), dir: c.Dir, timeout: c.Timeout, tty: c.TTY, lines: c.Lines, tag: c.Tag, rows: c.Rows, cols: c.Cols, stdin: c.Stdin}
 	env := baseEnv()
 	if o.InheritEnv {
 		env = os.Environ()

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"time"
 
+	"ergo.services/application/radar"
 	"ergo.services/ergo/act"
 	"ergo.services/ergo/gen"
 )
@@ -25,6 +26,9 @@ func factoryManager() gen.ProcessBehavior {
 func (m *manager) Init(args ...any) error {
 	m.options = args[0].(Options)
 	m.sessions = map[gen.PID]SessionInfo{}
+	if m.options.Radar {
+		return registerMetrics(m)
+	}
 	return nil
 }
 
@@ -34,36 +38,41 @@ func (m *manager) HandleCall(from gen.PID, ref gen.Ref, request any) (any, error
 	case requestStart:
 		p, err := m.options.resolve(r.Cmd, from.Node, local)
 		if err != nil {
-			return m.refuse(from, err), nil
+			return m.refuse(from, r.Cmd, err), nil
 		}
 		if m.busy() {
+			m.count(p.metric, "busy")
 			return reply{Error: fmt.Sprintf("exec: %d commands run already", m.options.MaxSessions)}, nil
 		}
 		var ospid int
 		pid, err := m.Spawn(factorySession, gen.ProcessOptions{LinkParent: true}, m.options, p, from, &ospid)
 		if err != nil {
+			m.count(p.metric, "error")
 			return reply{Error: fmt.Sprintf("exec: %s: %s", p.label, err)}, nil
 		}
 		m.MonitorPID(pid)
 		m.sessions[pid] = SessionInfo{Session: pid, Tag: p.tag, Caller: from, Command: p.label, TTY: p.tty, OSPID: ospid, Started: time.Now()}
 		m.Log().Info("%s started %q (session %s, pid %d)", from, p.label, pid, ospid)
+		m.gauges()
 		return reply{Session: pid}, nil
 
 	case requestRun:
 		p, err := m.options.resolve(r.Cmd, from.Node, local)
 		if err != nil {
-			return m.refuse(from, err), nil
+			return m.refuse(from, r.Cmd, err), nil
 		}
 		if p.tty {
 			return reply{Error: "exec: Run has no terminal: use Start"}, nil
 		}
 		if m.busy() {
+			m.count(p.metric, "busy")
 			return reply{Error: fmt.Sprintf("exec: %d commands run already", m.options.MaxSessions)}, nil
 		}
 		if p.timeout <= 0 {
 			p.timeout = m.options.RunTimeout
 		}
 		m.runs++
+		m.gauges()
 		m.Log().Info("%s runs %q", from, p.label)
 		node, self, o := m.Node(), m.PID(), m.options
 		go func() {
@@ -71,7 +80,7 @@ func (m *manager) HandleCall(from gen.PID, ref gen.Ref, request any) (any, error
 			if err != nil {
 				err = fmt.Errorf("exec: %s: %w", p.label, err)
 			}
-			node.Send(self, messageRunDone{to: from, ref: ref, result: res, err: err})
+			node.Send(self, messageRunDone{to: from, ref: ref, result: res, err: err, metric: p.metric})
 		}()
 		return nil, nil // the goroutine answers
 
@@ -92,13 +101,18 @@ func (m *manager) HandleMessage(from gen.PID, message any) error {
 	switch msg := message.(type) {
 	case messageRunDone:
 		m.runs--
+		m.gauges()
 		r := reply{Result: msg.result}
 		if msg.err != nil {
 			r = reply{Error: msg.err.Error()}
+			m.count(msg.metric, "error")
+		} else {
+			m.count(msg.metric, result(msg.result.Code, msg.result.Signal, msg.result.TimedOut))
 		}
 		m.SendResponse(msg.to, msg.ref, r)
 	case gen.MessageDownPID:
 		delete(m.sessions, msg.PID)
+		m.gauges()
 	}
 	return nil
 }
@@ -107,11 +121,12 @@ func (m *manager) busy() bool {
 	return len(m.sessions)+m.runs >= m.options.MaxSessions
 }
 
-func (m *manager) refuse(from gen.PID, err error) reply {
+func (m *manager) refuse(from gen.PID, cmd Cmd, err error) reply {
 	r := reply{Error: err.Error()}
 	switch {
 	case errors.Is(err, errDenied):
 		r.Denied = true
+		m.count(metricCommand(cmd), "denied")
 		m.Log().Warning("refused %s: %s", from, err)
 	case errors.Is(err, errUnknown):
 		r.Unknown = true
@@ -125,5 +140,18 @@ func (m *manager) HandleInspect(from gen.PID, item ...string) map[string]string 
 		"runs":         fmt.Sprint(m.runs),
 		"max_sessions": fmt.Sprint(m.options.MaxSessions),
 		"commands":     fmt.Sprint(len(m.options.Commands)),
+	}
+}
+
+func (m *manager) count(command, result string) {
+	if m.options.Radar {
+		countCommand(m, command, result)
+	}
+}
+
+func (m *manager) gauges() {
+	if m.options.Radar {
+		radar.GaugeSet(m, metricRunning, float64(len(m.sessions)), []string{"session"})
+		radar.GaugeSet(m, metricRunning, float64(m.runs), []string{"run"})
 	}
 }

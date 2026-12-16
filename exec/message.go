@@ -33,6 +33,7 @@ func networkTypes() []any {
 
 // Internal messages, from goroutines on this node.
 type messageRunDone struct {
+	metric string
 	to     gen.PID
 	ref    gen.Ref
 	result Result
