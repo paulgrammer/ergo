@@ -1,0 +1,41 @@
+# Commands and shells on Ergo nodes. host-a and host-b run the exec
+# application; monitor may run their named commands only; ops (you) may run
+# anything, shells included.
+#
+#   docker compose up --build -d
+#   docker compose logs -f monitor
+#   docker compose run --rm ops shell -node exec@host-a
+#   docker compose run --rm ops run -node exec@host-b -- uname -a
+#   docker compose run --rm ops cmd -node exec@host-b -t top
+#   docker compose down
+name: exec-ops
+
+x-node: &node
+  build:
+    context: ../..
+    dockerfile: examples/ops/Dockerfile
+  image: exec-ops
+
+services:
+  host-a:
+    <<: *node
+    hostname: host-a
+    command: ["host"]
+
+  host-b:
+    <<: *node
+    hostname: host-b
+    command: ["host"]
+
+  monitor:
+    <<: *node
+    hostname: monitor
+    command: ["monitor", "-hosts", "exec@host-a,exec@host-b"]
+    depends_on: [host-a, host-b]
+
+  ops:
+    <<: *node
+    hostname: ops
+    profiles: [cli] # not started by `up`: `docker compose run --rm ops ...`
+    stdin_open: true
+    tty: true
