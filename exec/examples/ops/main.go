@@ -53,7 +53,7 @@ func main() {
 	hosts := fs.String("hosts", "exec@host-a,exec@host-b", "hosts to watch (monitor)")
 	tty := fs.Bool("t", false, "run in a terminal (run, cmd)")
 	verbose := fs.Bool("v", false, "show Ergo's logs")
-	fs.Parse(args)
+	_ = fs.Parse(args) // ExitOnError: it exits rather than return an error
 
 	switch mode {
 	case "host":
@@ -92,7 +92,7 @@ func host(verbose bool) {
 func startNode(name string, options exec.Options, accept bool, level gen.LogLevel) gen.Node {
 	nopt := gen.NodeOptions{Applications: []gen.ApplicationBehavior{exec.CreateApp(options)}}
 	nopt.Log.Level = level
-	nopt.Log.DefaultLogger.DisableBanner = accept == false && level == gen.LogLevelDisabled
+	nopt.Log.DefaultLogger.DisableBanner = !accept && level == gen.LogLevelDisabled
 	nopt.Network.Cookie = "exec-example"
 	if accept {
 		nopt.Network.Acceptors = []gen.AcceptorOptions{{Host: "0.0.0.0", Port: 15000}}
@@ -111,7 +111,10 @@ func startNode(name string, options exec.Options, accept bool, level gen.LogLeve
 func route(node gen.Node, target gen.Atom) {
 	host := target.Host()
 	r := gen.NetworkRoute{Route: gen.Route{Host: host, Port: 15000}}
-	node.Network().AddRoute("^"+string(target)+"$", r, 10)
+	if err := node.Network().AddRoute("^"+string(target)+"$", r, 10); err != nil {
+		fmt.Fprintf(os.Stderr, "ops: route to %s: %s\n", target, err)
+		os.Exit(1)
+	}
 }
 
 // The monitor.
@@ -142,8 +145,8 @@ type check struct{}
 
 func (w *watcher) Init(args ...any) error {
 	w.hosts = args[0].([]gen.Atom)
-	w.SendAfter(w.PID(), check{}, 2*time.Second)
-	return nil
+	_, err := w.SendAfter(w.PID(), check{}, 2*time.Second)
+	return err
 }
 
 func (w *watcher) HandleMessage(from gen.PID, message any) error {
@@ -155,7 +158,7 @@ func (w *watcher) HandleMessage(from gen.PID, message any) error {
 		}
 		w.Log().Info("%s:%s", h, strings.TrimRight(string(r.Stdout), "\n"))
 	}
-	if w.tried == false && len(w.hosts) > 0 {
+	if !w.tried && len(w.hosts) > 0 {
 		// The monitor may run named commands, nothing else.
 		w.tried = true
 		_, err := exec.RunOn(w, w.hosts[0], exec.Cmd{Script: "cat /etc/shadow"})
@@ -165,8 +168,8 @@ func (w *watcher) HandleMessage(from gen.PID, message any) error {
 			w.Log().Error("a shell line wasn't refused: %v", err)
 		}
 	}
-	w.SendAfter(w.PID(), check{}, 10*time.Second)
-	return nil
+	_, err := w.SendAfter(w.PID(), check{}, 10*time.Second)
+	return err // without the next check, stop rather than go quiet
 }
 
 // The client.
@@ -204,7 +207,7 @@ func client(mode string, target gen.Atom, args []string, tty, verbose bool) int 
 		}
 		cmd.Name, cmd.Args = args[0], args[1:]
 	}
-	if cmd.TTY && stdinTTY == false {
+	if cmd.TTY && !stdinTTY {
 		fmt.Fprintln(os.Stderr, "ops: -t needs a terminal")
 		return 2
 	}
@@ -233,14 +236,14 @@ func client(mode string, target gen.Atom, args []string, tty, verbose bool) int 
 		// Raw: every key goes to the remote terminal, Ctrl-C included.
 		state, err := term.MakeRaw(int(os.Stdin.Fd()))
 		if err == nil {
-			defer term.Restore(int(os.Stdin.Fd()), state)
+			defer func() { _ = term.Restore(int(os.Stdin.Fd()), state) }()
 		}
 		winch := make(chan os.Signal, 1)
 		signal.Notify(winch, syscall.SIGWINCH)
 		go func() {
 			for range winch {
 				if cols, rows, err := term.GetSize(int(os.Stdout.Fd())); err == nil {
-					node.Send(pid, resize{rows: uint16(rows), cols: uint16(cols)})
+					_ = node.Send(pid, resize{rows: uint16(rows), cols: uint16(cols)}) // fails only once the bridge is gone
 				}
 			}
 		}()
@@ -254,7 +257,7 @@ func client(mode string, target gen.Atom, args []string, tty, verbose bool) int 
 				if s == syscall.SIGTERM {
 					name = "TERM"
 				}
-				node.Send(pid, sendSignal{name: name})
+				_ = node.Send(pid, sendSignal{name: name}) // fails only once the bridge is gone
 			}
 		}()
 	}
@@ -263,10 +266,12 @@ func client(mode string, target gen.Atom, args []string, tty, verbose bool) int 
 		for {
 			n, err := os.Stdin.Read(buf)
 			if n > 0 {
-				node.Send(pid, input{data: append([]byte(nil), buf[:n]...)})
+				if node.Send(pid, input{data: append([]byte(nil), buf[:n]...)}) != nil {
+					return // the bridge is gone
+				}
 			}
 			if err != nil {
-				node.Send(pid, input{eof: true})
+				_ = node.Send(pid, input{eof: true})
 				return
 			}
 		}
@@ -340,21 +345,25 @@ func (b *bridge) HandleMessage(from gen.PID, message any) error {
 		}
 	case input:
 		if m.eof {
-			exec.CloseStdin(b, b.session)
-		} else {
-			exec.Write(b, b.session, m.data)
+			return b.check(exec.CloseStdin(b, b.session))
 		}
+		return b.check(exec.Write(b, b.session, m.data))
 	case resize:
-		exec.Resize(b, b.session, m.rows, m.cols)
+		return b.check(exec.Resize(b, b.session, m.rows, m.cols))
 	case sendSignal:
-		exec.Signal(b, b.session, m.name)
+		return b.check(exec.Signal(b, b.session, m.name))
 	case exec.Output:
+		out := os.Stdout
 		if m.Stderr {
-			os.Stderr.Write(m.Data)
-		} else {
-			os.Stdout.Write(m.Data)
+			out = os.Stderr
 		}
-		exec.Ack(b, m)
+		if _, err := out.Write(m.Data); err != nil {
+			// Nobody reads the output (a closed pipe): stop the command.
+			_ = exec.Signal(b, b.session, "TERM")
+			b.exited <- 1
+			return gen.TerminateReasonNormal
+		}
+		return b.check(exec.Ack(b, m))
 	case exec.Exited:
 		code := m.Code
 		switch {
@@ -370,4 +379,15 @@ func (b *bridge) HandleMessage(from gen.PID, message any) error {
 		return gen.TerminateReasonNormal
 	}
 	return nil
+}
+
+// check ends the bridge when the session can't be reached: it is gone, and
+// its Exited won't come.
+func (b *bridge) check(err error) error {
+	if err == nil {
+		return nil
+	}
+	fmt.Fprintf(os.Stderr, "\r\nops: lost the session: %s\r\n", err)
+	b.exited <- 1
+	return gen.TerminateReasonNormal
 }

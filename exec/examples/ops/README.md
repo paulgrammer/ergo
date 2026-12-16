@@ -14,7 +14,7 @@ docker compose logs -f monitor
 docker compose run --rm ops shell -node exec@host-a          # an interactive shell: Ctrl-C, resizes, exit code
 docker compose run --rm ops run -node exec@host-b -- uname -a
 docker compose run --rm ops cmd -node exec@host-b disk /
-docker compose run --rm ops cmd -node exec@host-a '/;id'     # refused: the argument doesn't match
+docker compose run --rm ops cmd -node exec@host-a disk '/;id'  # refused: the argument doesn't match
 docker compose run --rm ops cmd -node exec@host-a -t top     # a named command in a terminal
 docker compose run --rm ops list -node exec@host-a
 docker compose down
