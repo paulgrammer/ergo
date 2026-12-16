@@ -1,0 +1,73 @@
+# Programs that don't speak Ergo find Ergo nodes through DNS. The dns node
+# answers for ergo.internal from the etcd registrar; Prometheus and the client
+# use it as their DNS server.
+#
+#   docker compose up --build -d
+#   docker compose exec client dig +short web.svc.ergo.internal
+#   docker compose exec client dig +short SRV _metrics._tcp.ergo.internal
+#   docker compose exec client curl -s web.svc.ergo.internal:8080
+#   open http://localhost:19090/targets   (Prometheus found the nodes by SRV)
+#   docker compose down
+name: dns-discovery
+
+x-node: &node
+  build:
+    context: ../..
+    dockerfile: examples/discovery/Dockerfile
+  image: dns-discovery
+  depends_on: [etcd]
+  restart: on-failure # until etcd answers
+  networks: [cluster]
+
+services:
+  etcd:
+    image: quay.io/coreos/etcd:v3.6.0 # the registrar needs 3.6 or newer
+    command:
+      - etcd
+      - --listen-client-urls=http://0.0.0.0:2379
+      - --advertise-client-urls=http://etcd:2379
+    networks: [cluster]
+
+  dns:
+    <<: *node
+    hostname: dns
+    command: ["dns"]
+    networks:
+      cluster:
+        ipv4_address: 172.30.0.53 # a resolver needs a fixed address
+
+  w1:
+    <<: *node
+    hostname: w1
+    command: ["worker"]
+  w2:
+    <<: *node
+    hostname: w2
+    command: ["worker"]
+  w3:
+    <<: *node
+    hostname: w3
+    command: ["worker"]
+    environment:
+      TAGS: canary
+
+  prometheus:
+    image: prom/prometheus:latest
+    dns: [172.30.0.53]
+    volumes: [./prometheus.yml:/etc/prometheus/prometheus.yml:ro]
+    ports: ["19090:9090"]
+    depends_on: [dns]
+    networks: [cluster]
+
+  client:
+    image: alpine:3.21
+    command: ["sh", "-c", "apk add -q bind-tools curl && sleep infinity"]
+    dns: [172.30.0.53]
+    depends_on: [dns]
+    networks: [cluster]
+
+networks:
+  cluster:
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24

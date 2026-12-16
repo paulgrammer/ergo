@@ -1,0 +1,44 @@
+# Names for the hosts of a Nebula network. The controller runs the network
+# and answers DNS with the hosts' overlay addresses; the hosts use it as
+# their DNS server, and reach each other over Nebula by name.
+#
+#   docker compose up --build -d
+#   docker compose exec a dig +short host.b.node.ergo.internal      # b's Nebula address
+#   docker compose exec a curl -s host.b.node.ergo.internal:8080    # over Nebula
+#   docker compose down
+name: dns-overlay
+
+x-node: &node
+  build:
+    context: ../../..
+    dockerfile: dns/examples/overlay/Dockerfile
+  image: dns-overlay
+
+x-host: &host
+  <<: *node
+  command: ["-role", "host"]
+  cap_add: [NET_ADMIN] # Nebula's tun device
+  devices: ["/dev/net/tun:/dev/net/tun"]
+  dns: [10.230.0.53]
+  depends_on: [controller]
+
+services:
+  controller:
+    <<: *node
+    hostname: controller
+    command: ["-role", "controller"]
+    networks:
+      underlay: { ipv4_address: 10.230.0.53 }
+
+  a:
+    <<: *host
+    hostname: a
+    networks: [underlay]
+  b:
+    <<: *host
+    hostname: b
+    networks: [underlay]
+
+networks:
+  underlay:
+    ipam: { config: [{ subnet: 10.230.0.0/24 }] }

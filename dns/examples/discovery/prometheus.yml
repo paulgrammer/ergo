@@ -1,0 +1,11 @@
+global:
+  scrape_interval: 10s
+
+scrape_configs:
+  # Every Ergo node with radar, found through the dns application's SRV
+  # records: no target list to keep up.
+  - job_name: ergo
+    dns_sd_configs:
+      - names: [_metrics._tcp.ergo.internal]
+        type: SRV
+        refresh_interval: 10s
