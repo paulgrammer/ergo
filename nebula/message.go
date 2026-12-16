@@ -46,6 +46,10 @@ type messageRenewCheck struct{}
 // messageWatch triggers a (re)subscription to the signer's membership event.
 type messageWatch struct{}
 
+// requestInspect asks an actor on this node for what HandleInspect reports,
+// by name: the radar reporter reads the actors this way.
+type requestInspect struct{}
+
 // networkTypes are the types that cross the wire and must be registered with
 // EDF on every node running the application. Order matters: a struct must be
 // registered after the types it embeds.

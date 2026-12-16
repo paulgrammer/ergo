@@ -61,6 +61,8 @@ type reply struct {
 type messageFileDone struct {
 	to    gen.PID
 	ref   gen.Ref
+	drive string
+	op    string
 	reply reply
 }
 

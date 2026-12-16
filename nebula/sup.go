@@ -41,6 +41,14 @@ func (s *nebulaSup) Init(args ...any) (act.SupervisorSpec, error) {
 			Factory: factorySigner,
 			Args:    []any{*options.Authority},
 		})
+		if len(options.Authority.Signers) > 1 {
+			// After the signer, which it tells what it decided.
+			children = append(children, act.SupervisorChildSpec{
+				Name:    nameElection,
+				Factory: factoryElection,
+				Args:    []any{*options.Authority},
+			})
+		}
 	}
 	children = append(children, act.SupervisorChildSpec{
 		Name:    nameTunnel,
@@ -52,6 +60,14 @@ func (s *nebulaSup) Init(args ...any) (act.SupervisorSpec, error) {
 			Name:    nameEnroller,
 			Factory: factoryEnroller,
 			Args:    []any{*options.Enrollment, p},
+		})
+	}
+
+	if options.Radar {
+		children = append(children, act.SupervisorChildSpec{
+			Name:    nameRadar,
+			Factory: factoryReporter,
+			Args:    []any{options},
 		})
 	}
 

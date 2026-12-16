@@ -398,6 +398,9 @@ func (a *authority) save(cas []CA) error {
 // rotation describes a rotation in progress, for inspection.
 func (a *authority) rotation(now time.Time) map[string]string {
 	m := map[string]string{"ca_signing": a.prints[0], "ca_trusted": fmt.Sprintf("%d", len(a.cas))}
+	if c, _, err := cert.UnmarshalCertificateFromPEM(a.cas[0].Cert); err == nil {
+		m["ca_not_after"] = c.NotAfter().Format(time.RFC3339)
+	}
 	for i, c := range a.cas {
 		if i > 0 && c.ActivateAt.IsZero() == false {
 			m["ca_staged_signs_at"] = c.ActivateAt.Format(time.RFC3339)

@@ -22,7 +22,7 @@ func (a *rcloneApp) Load(args ...any) (gen.ApplicationSpec, error) {
 	if err := validate(a.options); err != nil {
 		return gen.ApplicationSpec{}, err
 	}
-	return gen.ApplicationSpec{
+	spec := gen.ApplicationSpec{
 		Name:        Name,
 		Description: "rclone mounts",
 		Version:     Version,
@@ -35,7 +35,12 @@ func (a *rcloneApp) Load(args ...any) (gen.ApplicationSpec, error) {
 		Group: []gen.ApplicationMemberSpec{
 			{Name: nameSup, Factory: factorySup},
 		},
-	}, nil
+	}
+	if a.options.Radar {
+		// The reporter registers its signals and metrics as it starts.
+		spec.Depends.Applications = append(spec.Depends.Applications, "radar")
+	}
+	return spec, nil
 }
 
 type rcloneSup struct {
@@ -52,6 +57,12 @@ func (s *rcloneSup) Init(args ...any) (act.SupervisorSpec, error) {
 	if ok == false {
 		return act.SupervisorSpec{}, errNoOptions
 	}
+	children := []act.SupervisorChildSpec{
+		{Name: nameMounter, Factory: factoryMounter, Args: []any{options}},
+	}
+	if options.Radar {
+		children = append(children, act.SupervisorChildSpec{Name: nameRadar, Factory: factoryReporter, Args: []any{options}})
+	}
 	return act.SupervisorSpec{
 		Type: act.SupervisorTypeOneForOne,
 		Restart: act.SupervisorRestart{
@@ -59,8 +70,6 @@ func (s *rcloneSup) Init(args ...any) (act.SupervisorSpec, error) {
 			Intensity: 5,
 			Period:    10,
 		},
-		Children: []act.SupervisorChildSpec{
-			{Name: nameMounter, Factory: factoryMounter, Args: []any{options}},
-		},
+		Children: children,
 	}, nil
 }

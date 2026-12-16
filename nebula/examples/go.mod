@@ -10,6 +10,10 @@ require (
 
 require (
 	dario.cat/mergo v1.0.2 // indirect
+	ergo.services/actor/health v0.1.0 // indirect
+	ergo.services/actor/leader v0.3.0 // indirect
+	ergo.services/actor/metrics v0.3.0 // indirect
+	ergo.services/application/radar v0.1.0 // indirect
 	filippo.io/bigmod v0.1.0 // indirect
 	github.com/anmitsu/go-shlex v0.0.0-20200514113438-38f4b401e2be // indirect
 	github.com/armon/go-radix v1.0.0 // indirect

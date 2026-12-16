@@ -153,6 +153,7 @@ The remote's parameters are `node` (the drive's node), `drive` and, when one pro
 | Process | Role |
 |---|---|
 | `rclone_sup` | Supervisor (one-for-one, transient) |
+| `rclone_radar` | Reports to the radar application, when `Options.Radar` is set (see Health and metrics) |
 | `rclone_mounter` | Owns the drives, the mounts and rclone's config; answers `Mount`/`Unmount`/`List`, `Files` and the ergo backend; publishes `MountUp`/`MountDown` to the `rclone` event |
 
 The application is permanent: if the mounter can't be kept up, the node stops. Stopping the application unmounts everything, once what was written is uploaded.
@@ -169,6 +170,7 @@ The application is permanent: if the mounter can't be kept up, the node stops. S
 | RetryInterval | 5s | Wait before mounting a failed or exited mount again |
 | CacheSyncTimeout | 2m | How long an unmount waits for uploads |
 | UnmountTimeout | 30s | How long a graceful unmount may take before the mount is detached |
+| Radar / RadarInterval | false / 2s | Report health and metrics to the radar application (see Health and metrics) |
 
 | Drive | Description |
 |---|---|
@@ -180,6 +182,26 @@ The application is permanent: if the mounter can't be kept up, the node stops. S
 | Method | `mount` or `mount2` (FUSE implementation). Default: rclone's choice. |
 | Access | Node names (regexps) that may `Read` and `Write` the drive from other nodes. Nil: every node. |
 | Remotes | Remotes only this drive uses |
+
+## Health and metrics
+
+With `Radar: true`, the drives are reported to the [radar application](https://docs.ergo.services/extra-library/applications/radar), which must run on the node too, listed before rclone:
+
+```go
+Applications: []gen.ApplicationBehavior{
+    radar.CreateApp(radar.Options{Port: 9090}),
+    rclone.CreateApp(rclone.Options{Radar: true, ...}),
+}
+```
+
+- **Readiness:** each drive with a `Path` is a signal, `rclone_<name>`, down while the drive isn't mounted, so `/health/ready` answers 503 until every mount is up. A drive unmounted with `Unmount` stops counting. Drives used directly have no signal.
+- **Metrics** on `/metrics`, each with radar's `node` label:
+
+| Metric | Type | What |
+|---|---|---|
+| `rclone_drive_mounted{drive}` | gauge | 1 while the drive is mounted |
+| `rclone_drive_uploads{drive}` | gauge | Files written to the mount and not uploaded yet |
+| `rclone_file_requests_total{drive,op,result}` | counter | File requests answered for `Files` and the ergo backend; `result` is `ok`, `not_exist`, `error` or `denied` (refused by `Access`) |
 
 ## Backends
 

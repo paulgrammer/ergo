@@ -23,10 +23,15 @@ const (
 	// DefaultCacheSyncTimeout bounds the wait for the VFS cache to upload what
 	// was written, before an unmount.
 	DefaultCacheSyncTimeout = 2 * time.Minute
+
+	// DefaultRadarInterval is how often the drives are reported to radar
+	// (Options.Radar).
+	DefaultRadarInterval = 2 * time.Second
 	// DefaultCallTimeout is how long Mount, Unmount and List wait for the
 	// mounter. Mounting reaches the remote, and unmounting waits for uploads.
 	DefaultCallTimeout = 5 * time.Minute
 
 	nameSup     gen.Atom = "rclone_sup"
 	nameMounter gen.Atom = "rclone_mounter"
+	nameRadar   gen.Atom = "rclone_radar"
 )

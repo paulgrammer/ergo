@@ -122,6 +122,8 @@ func (t *tunnel) HandleMessage(from gen.PID, message any) error {
 
 func (t *tunnel) HandleCall(from gen.PID, ref gen.Ref, request any) (any, error) {
 	switch request.(type) {
+	case requestInspect:
+		return t.HandleInspect(from), nil
 	case requestInfo:
 		return t.info(), nil
 	case requestPeers:

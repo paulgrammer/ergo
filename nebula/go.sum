@@ -1,6 +1,14 @@
 cloud.google.com/go v0.34.0/go.mod h1:aQUYkXzVsufM+DwF1aE+0xfcU+56JwCaLick0ClmMTw=
 dario.cat/mergo v1.0.2 h1:85+piFYR1tMbRrLcDwR18y4UKJ3aH1Tbzi24VRW1TK8=
 dario.cat/mergo v1.0.2/go.mod h1:E/hbnu0NxMFBjpMIE34DRGLWqDy0g5FuKDhCb31ngxA=
+ergo.services/actor/health v0.1.0 h1:CP/g6B4BeGFKNKwQ72oUWJvUDTCsS54ml3tbWgxNRuY=
+ergo.services/actor/health v0.1.0/go.mod h1:yXKZ2Y7fGLpMb0bPzavLoAKXOJrzRmDDY8zSZCi2qIE=
+ergo.services/actor/leader v0.3.0 h1:de6O0hA+TzUMRyKp/J1tj+ZI3dWFFn7bqRtWf6waS3E=
+ergo.services/actor/leader v0.3.0/go.mod h1:buHv1dDJIax0/TEj6jfUDoX621h35wTgXoQwUSbWqx0=
+ergo.services/actor/metrics v0.3.0 h1:9f9AYwFvH2jPm70dzDw/t8AftUfvXasiGkZx3awtczk=
+ergo.services/actor/metrics v0.3.0/go.mod h1:OLXYtvyYe/maoI8+APdJMeHhGvlwU39oamAVt92RDU4=
+ergo.services/application/radar v0.1.0 h1:laeOKcjbk3gXM+vaskG9NT0SSoiUucMxwT/0RlwBY1g=
+ergo.services/application/radar v0.1.0/go.mod h1:lFsN7UzDOaMjn4rJDHBzWCcst/v+Dwo2hIZmS7Xm8is=
 ergo.services/ergo v1.999.330 h1:9reLfSUoaAmg1ITcdTGGhJ9UXawQW+xR9yeqHbjsddE=
 ergo.services/ergo v1.999.330/go.mod h1:2WcCdXUIZvCfy9Kkac3Sx6V/tB23Mx3yK6xz77hRfbM=
 filippo.io/bigmod v0.1.0 h1:UNzDk7y9ADKST+axd9skUpBQeW7fG2KrTZyOE4uGQy8=

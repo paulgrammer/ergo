@@ -48,6 +48,16 @@ type Options struct {
 	// written before an unmount. Default: DefaultCacheSyncTimeout.
 	CacheSyncTimeout time.Duration
 
+	// Radar reports the drives to the radar application
+	// (ergo.services/application/radar), which must run on the node too: a
+	// readiness signal per mounted drive ("rclone_<name>", down while the
+	// drive is), and Prometheus metrics. List radar before rclone in the
+	// node's Applications. Off by default.
+	Radar bool
+	// RadarInterval is how often the drives are reported. Default:
+	// DefaultRadarInterval.
+	RadarInterval time.Duration
+
 	// newMounter replaces the FUSE mounter in tests.
 	newMounter func() mounter
 }
@@ -115,6 +125,9 @@ func applyDefaults(o Options) Options {
 	}
 	if o.CacheSyncTimeout <= 0 {
 		o.CacheSyncTimeout = DefaultCacheSyncTimeout
+	}
+	if o.RadarInterval <= 0 {
+		o.RadarInterval = DefaultRadarInterval
 	}
 	if o.newMounter == nil {
 		o.newMounter = newFuseMounter

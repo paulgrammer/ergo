@@ -134,11 +134,13 @@ nebula.Monitor(process) / Link   // subscribe to the state event
 
 | Process | Runs when | What it does |
 |---|---|---|
-| `nebula_signer` | `Options.Authority` is set | Serves `EnrollRequest` over Ergo. Rejects a node enrolling under another node's name. Allocates and leases addresses, and signs the node's public key. Publishes `Membership` to the `nebula_membership` event (buffered, so new subscribers get the current value). |
+| `nebula_signer` | `Options.Authority` is set | Serves `EnrollRequest` over Ergo. Rejects a node enrolling under another node's name. Allocates and leases addresses, and signs the node's public key. Publishes `Membership` to the `nebula_membership` event (buffered, so new subscribers get the current value). With several signers, only the leader does this; the others refuse enrollments and relay the leader's membership. |
+| `nebula_election` | `Authority.Signers` lists more than one signer | Elects the leading signer with [`ergo.services/actor/leader`](https://docs.ergo.services/extra-library/actors/leader) and tells `nebula_signer` its role. |
 | `nebula_tunnel` | always | Runs embedded Nebula with its config built in memory. Applies credentials and membership in place. Installs and removes Ergo routes. Publishes `MessageUp`/`MessageDown` to the `nebula` event. If Nebula exits, the supervisor restarts it. |
-| `nebula_enroller` | `Options.Enrollment` is set | Enrolls with the first signer that answers, retrying on failure. Renews ahead of expiry (`RenewBefore`, default a third of the certificate lifetime). Go timers stop while the host is suspended, so a wall-clock check also runs every `RenewCheckInterval` (10m) and renews at once if the renewal point has passed. Set `RenewCheckSpec` to run that check as a node cron job named `nebula_renew_check` instead. The job is removed when the application stops. Monitors the signer's membership event and watches again if the signer goes away. |
+| `nebula_enroller` | `Options.Enrollment` is set | Enrolls with the first signer that answers, retrying on failure. Renews ahead of expiry (`RenewBefore`, default a third of the certificate lifetime). Go timers stop while the host is suspended, so a wall-clock check also runs every `RenewCheckInterval` (10m) and renews at once if the renewal point has passed. Set `RenewCheckSpec` to run that check as a node cron job named `nebula_renew_check` instead. The job is removed when the application stops. Monitors the signer's membership event; if that signer goes away, watches it or another signer again. |
+| `nebula_radar` | `Options.Radar` is set | Reports to the radar application (see Health and metrics). |
 
-All three run under `nebula_sup` (one-for-one, transient restarts). The application is permanent: if Nebula can't be kept up, the node stops.
+They run under `nebula_sup` (one-for-one, transient restarts). The application is permanent: if Nebula can't be kept up, the node stops.
 
 ## Options
 
@@ -158,16 +160,45 @@ All three run under `nebula_sup` (one-for-one, transient restarts). The applicat
 | UnsafeRoutes | none | Static routes to non-Nebula networks through gateways (see Unsafe routes) |
 | Gateway | none | Forward into the unsafe networks in this node's certificate: IPv4 forwarding and, with `Masquerade`, an nftables rule. Linux. |
 | Logger | stderr, warnings | Nebula's own logs |
+| Radar / RadarInterval | false / 5s | Report health and metrics to the radar application (see Health and metrics) |
 
 | AuthorityOptions | Default | Description |
 |---|---|---|
 | Network | required | Network addresses are issued from |
-| Store | in memory | CA and address leases. Use `NewFileStore(dir)` so a restarted signer keeps them. |
+| Store | in memory (one signer) | CA and address leases. Use `NewFileStore(dir)` so a restarted signer keeps them. Several signers must share one, and it's required then. |
+| Signers / MinSigners | none / a majority | Several signers, this one included, that elect a leader (see Several signers) |
 | CertTTL / CATTL | 30 days / 10 years | Certificate lifetimes |
 | Lighthouses / Reserved | none | Lighthouses with a `Node` get their `Addr` reserved |
 | Authorize | accept, with the requested groups | Decide who may enroll and with which groups |
 | Rotation | off | Opt-in automatic CA rotation (see below) |
 | UnsafeNetworks | none | Networks members may be gateways to (see Unsafe routes) |
+
+### Several signers
+
+One signer is a single point of failure for enrollment and renewal, though not for the network: members keep their tunnels while it's down. To keep issuing through a failure, run several signers that share a `Store` and list each other in `Signers`:
+
+```go
+signers := []gen.Atom{"signer@a", "signer@b", "signer@c"}
+
+// On each of the three:
+nebula.Options{
+    Authority: &nebula.AuthorityOptions{
+        Network: netip.MustParsePrefix("100.64.0.0/24"),
+        Store:   sharedStore, // one they all reach, e.g. backed by a database
+        Signers: signers,
+    },
+    Enrollment: &nebula.Enrollment{Signers: signers},
+}
+
+// Members list them all too, and try them in order.
+nebula.Options{Enrollment: &nebula.Enrollment{Signers: signers}}
+```
+
+The signers elect a leader with [`ergo.services/actor/leader`](https://docs.ergo.services/extra-library/actors/leader). Only the leader issues certificates, rotates the CA and publishes the membership, so addresses are never allocated twice. The others refuse enrollments with the leader's name, and members move on to the next signer. They also relay the leader's membership, so a member keeps getting updates whichever signer it watches. A signer that becomes leader loads the CA and the leases from the store first.
+
+- `MinSigners` is how many signers must see each other for one to lead. The default, a majority, means two groups split apart can't both have a leader, but a majority must be up to issue. With two signers, that's both.
+- The signers reach each other over the underlay, like members reach them: a registrar or static routes.
+- `NewMemoryStore` and `NewFileStore` are for a single signer, unless the file store's directory is shared and only the leader writes to it.
 
 ### CA rotation
 
@@ -229,10 +260,38 @@ Enrollment: &nebula.Enrollment{Signers: signers, RouteUnsafe: true},
 
 The gateway needs `CAP_NET_ADMIN`. Configured-PKI nodes can use `Options.UnsafeRoutes` for static routes, with certificates signed with unsafe networks elsewhere.
 
+## Health and metrics
+
+With `Radar: true`, the node reports to the [radar application](https://docs.ergo.services/extra-library/applications/radar), which must run on the node too, listed before nebula:
+
+```go
+Applications: []gen.ApplicationBehavior{
+    radar.CreateApp(radar.Options{Port: 9090}),
+    nebula.CreateApp(nebula.Options{Radar: true, ...}),
+}
+```
+
+- **Readiness:** the signal `nebula_tunnel` is down while the data plane is, so `/health/ready` answers 503 until Nebula is up.
+- **Metrics** on `/metrics`, each with radar's `node` label:
+
+| Metric | Type | What |
+|---|---|---|
+| `nebula_up` | gauge | 1 while the data plane is up |
+| `nebula_peers{relayed}` | gauge | Tunnels to other hosts, direct and relayed |
+| `nebula_restarts_total` | counter | Data plane exits the supervisor restarted |
+| `nebula_address_changes_total` | counter | Data plane replaced for a new address |
+| `nebula_cert_not_after_seconds` | gauge | When this node's certificate expires (Unix time), with Enrollment |
+| `nebula_renewals_total` / `nebula_renewal_failures_total` | counter | Renewals, and failed enrollments and renewals |
+| `nebula_signer_members` | gauge | Members the signer knows, with Authority |
+| `nebula_signer_issued_total` / `nebula_signer_rejected_total` | counter | Certificates issued, enrollments refused |
+| `nebula_signer_ca_not_after_seconds` | gauge | When the signing CA expires (Unix time) |
+| `nebula_signer_cas_trusted` / `nebula_signer_certs_from_old_ca` | gauge | 2 trusted CAs and the old CA's live certificates during a rotation |
+
+The reporter reads the actors every `RadarInterval` (5s) with what they report to `Inspect`, so an alert on `time() > nebula_cert_not_after_seconds - 86400` catches a node that stopped renewing.
+
 ## Notes and limits
 
 - **Who may enroll:** anyone who passes the Ergo cookie check. Use TLS and a strong cookie on the signer's acceptor, and use `Authorize` to restrict names and groups.
-- **Several signers** need a shared `Store` (a database, etcd) and must not allocate addresses concurrently. The memory and file stores are for a single signer.
 - **Changed address:** a renewal normally reloads Nebula in place. If the signer hands out a different address - a signer that lost its leases, for example after a restart with the memory store - Nebula can't take it in place, so the data plane is restarted on the new address. Members see `MessageDown` then `MessageUp`. Give the signer a `NewFileStore` (or a shared store) to keep addresses stable.
 - **CA rotation** needs a persistent `Store`: with the memory store a restarted signer starts a new CA, and every member has to enroll again.
 - **Nebula v1.11** has a race between `Close` and `Read` in its disabled tun device. Stopping right after starting can leave a reader blocked, so a stop gives up waiting after 5s. Tests that run real Nebula instances are skipped under `-race`; the actor tests run on a fake data plane and do run under `-race`.

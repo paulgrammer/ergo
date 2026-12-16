@@ -27,6 +27,7 @@ type enroller struct {
 	creds      Credentials
 	membership *Membership
 	watching   bool
+	watched    gen.Atom // the signer whose membership event is watched
 	renewAt    time.Time
 	renewal    gen.CancelFunc
 	retrying   bool // an enrollment retry is pending
@@ -106,7 +107,10 @@ func (e *enroller) HandleMessage(from gen.PID, message any) error {
 
 	case gen.MessageDownEvent:
 		// The signer we watch went away (node down or application stopped).
-		// Keep Nebula as it is and watch again once it is back.
+		// Keep Nebula as it is and watch again: it, or another signer.
+		if m.Event.Node != e.watched {
+			return nil // one we stopped watching
+		}
 		e.watching = false
 		e.Log().Warning("nebula enroller: lost membership updates from %s: %s", m.Event.Node, m.Reason)
 		e.SendAfter(e.PID(), messageWatch{}, e.options.RetryInterval)
@@ -121,6 +125,17 @@ func (e *enroller) HandleEvent(message gen.MessageEvent) error {
 	return nil
 }
 
+func (e *enroller) HandleCall(from gen.PID, ref gen.Ref, request any) (any, error) {
+	if _, ok := request.(requestInspect); ok {
+		return e.HandleInspect(from), nil
+	}
+	return gen.ErrUnsupported, nil
+}
+
+func (e *enroller) HandleCallName(name gen.Atom, from gen.PID, ref gen.Ref, request any) (any, error) {
+	return e.HandleCall(from, ref, request)
+}
+
 func (e *enroller) HandleInspect(from gen.PID, item ...string) map[string]string {
 	return map[string]string{
 		"signer":    string(e.signer),
@@ -128,6 +143,7 @@ func (e *enroller) HandleInspect(from gen.PID, item ...string) map[string]string
 		"addr":      e.creds.Addr,
 		"not_after": e.creds.NotAfter.Format(time.RFC3339),
 		"watching":  fmt.Sprintf("%t", e.watching),
+		"watched":   string(e.watched),
 		"renew_at":  e.renewAt.Format(time.RFC3339),
 		"renewals":  fmt.Sprintf("%d", e.renewals),
 		"late":      fmt.Sprintf("%d", e.lateRenews),
@@ -216,7 +232,9 @@ func (e *enroller) enroll(renew bool) {
 }
 
 func (e *enroller) accept(signer gen.Atom, creds Credentials, renew bool) {
-	if e.signer != signer {
+	if e.watching && e.watched != signer {
+		// Watch the signer that enrolled us: it knows us.
+		e.DemonitorEvent(gen.Event{Name: MembershipEvent, Node: e.watched})
 		e.watching = false
 	}
 	e.signer = signer
@@ -271,13 +289,30 @@ func (e *enroller) scheduleRenewal() {
 
 // watch subscribes to the issuing signer's membership event. The buffered
 // latest membership comes back right away.
+// watch monitors the membership event of the signer that enrolled us, or,
+// if it can't be reached, of another signer: with several signers, each
+// relays the leader's membership.
 func (e *enroller) watch() {
 	if e.watching || e.signer == "" {
 		return
 	}
-	events, err := e.MonitorEvent(gen.Event{Name: MembershipEvent, Node: e.signer})
+	candidates := []gen.Atom{e.signer}
+	for _, s := range e.options.Signers {
+		if s != e.signer {
+			candidates = append(candidates, s)
+		}
+	}
+	var events []gen.MessageEvent
+	var err error
+	for _, s := range candidates {
+		if events, err = e.MonitorEvent(gen.Event{Name: MembershipEvent, Node: s}); err == nil {
+			e.watched = s
+			break
+		}
+		e.Log().Debug("nebula enroller: watch %s: %s", s, err)
+	}
 	if err != nil {
-		e.Log().Warning("nebula enroller: watch %s: %s", e.signer, err)
+		e.Log().Warning("nebula enroller: no signer to watch: %s", err)
 		e.SendAfter(e.PID(), messageWatch{}, e.options.RetryInterval)
 		return
 	}

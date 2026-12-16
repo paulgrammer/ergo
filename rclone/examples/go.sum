@@ -6,6 +6,12 @@ cloud.google.com/go/auth/oauth2adapt v0.2.8 h1:keo8NaayQZ6wimpNSmW5OPc283g65QNIi
 cloud.google.com/go/auth/oauth2adapt v0.2.8/go.mod h1:XQ9y31RkqZCcwJWNSx2Xvric3RrU88hAYYbjDWYDL+c=
 cloud.google.com/go/compute/metadata v0.9.0 h1:pDUj4QMoPejqq20dK0Pg2N4yG9zIkYGdBtwLoEkH9Zs=
 cloud.google.com/go/compute/metadata v0.9.0/go.mod h1:E0bWwX5wTnLPedCKqk3pJmVgCBSM6qQI1yTBdEb3C10=
+ergo.services/actor/health v0.1.0 h1:CP/g6B4BeGFKNKwQ72oUWJvUDTCsS54ml3tbWgxNRuY=
+ergo.services/actor/health v0.1.0/go.mod h1:yXKZ2Y7fGLpMb0bPzavLoAKXOJrzRmDDY8zSZCi2qIE=
+ergo.services/actor/metrics v0.3.0 h1:9f9AYwFvH2jPm70dzDw/t8AftUfvXasiGkZx3awtczk=
+ergo.services/actor/metrics v0.3.0/go.mod h1:OLXYtvyYe/maoI8+APdJMeHhGvlwU39oamAVt92RDU4=
+ergo.services/application/radar v0.1.0 h1:laeOKcjbk3gXM+vaskG9NT0SSoiUucMxwT/0RlwBY1g=
+ergo.services/application/radar v0.1.0/go.mod h1:lFsN7UzDOaMjn4rJDHBzWCcst/v+Dwo2hIZmS7Xm8is=
 ergo.services/ergo v1.999.330 h1:9reLfSUoaAmg1ITcdTGGhJ9UXawQW+xR9yeqHbjsddE=
 ergo.services/ergo v1.999.330/go.mod h1:2WcCdXUIZvCfy9Kkac3Sx6V/tB23Mx3yK6xz77hRfbM=
 github.com/Azure/azure-sdk-for-go/sdk/azcore v1.23.1 h1:zvXfGJCWvywnCA814d8ZiVyt+fm9nnTE8xSb99zRyfo=

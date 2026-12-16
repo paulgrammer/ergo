@@ -1,6 +1,7 @@
 package nebula
 
 import (
+	"ergo.services/actor/leader"
 	"ergo.services/ergo/app"
 	"ergo.services/ergo/gen"
 )
@@ -33,7 +34,7 @@ func (a *nebulaApp) Load(args ...any) (gen.ApplicationSpec, error) {
 		"options": a.options,
 	}
 
-	return gen.ApplicationSpec{
+	spec := gen.ApplicationSpec{
 		Name:        Name,
 		Description: "Nebula mesh network",
 		Version:     Version,
@@ -53,5 +54,15 @@ func (a *nebulaApp) Load(args ...any) (gen.ApplicationSpec, error) {
 				Factory: factoryNebulaSup,
 			},
 		},
-	}, nil
+	}
+	if a := a.options.Authority; a != nil && len(a.Signers) > 1 {
+		// The election's votes cross the wire.
+		spec.Network.RegisterTypes = append(spec.Network.RegisterTypes, leader.NetworkTypes()...)
+		spec.Network.RegisterErrors = append(spec.Network.RegisterErrors, leader.ErrorTypes()...)
+	}
+	if a.options.Radar {
+		// The reporter registers its signal and metrics as it starts.
+		spec.Depends.Applications = append(spec.Depends.Applications, "radar")
+	}
+	return spec, nil
 }

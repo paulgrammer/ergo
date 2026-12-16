@@ -20,6 +20,10 @@ const (
 
 	DefaultRenewCheckInterval time.Duration = 10 * time.Minute
 
+	// DefaultRadarInterval is how often Nebula is reported to radar
+	// (Options.Radar).
+	DefaultRadarInterval time.Duration = 5 * time.Second
+
 	// CronJobRenewCheck is the cron job running the renewal check when
 	// Enrollment.RenewCheckSpec is set.
 	CronJobRenewCheck gen.Atom = "nebula_renew_check"
@@ -47,6 +51,8 @@ const (
 	nameTunnel   gen.Atom = "nebula_tunnel"
 	nameSigner   gen.Atom = "nebula_signer"
 	nameEnroller gen.Atom = "nebula_enroller"
+	nameRadar    gen.Atom = "nebula_radar"
+	nameElection gen.Atom = "nebula_election"
 )
 
 // stopTimeout bounds how long a stop waits for Nebula's readers to exit.

@@ -110,6 +110,9 @@ func (a *mountActor) HandleMessage(from gen.PID, message any) error {
 		if err := a.SendResponse(m.to, m.ref, m.reply); err != nil {
 			a.Log().Debug("rclone: answer a file request: %s", err)
 		}
+		if a.options.Radar {
+			countFileRequest(a, m.drive, m.op, m.reply)
+		}
 
 	case messageExited:
 		e, ok := a.mounts[m.name]
@@ -169,6 +172,9 @@ func (a *mountActor) HandleCall(from gen.PID, ref gen.Ref, request any) (any, er
 			return reply{Error: fmt.Sprintf("rclone: no drive named %q", r.Drive)}, nil
 		}
 		if local == false && e.spec.mayUse(from.Node, r.Op) == false {
+			if a.options.Radar {
+				countDenied(a, r.Drive, r.Op)
+			}
 			return reply{Error: fmt.Sprintf("rclone: %s may not %s on drive %q", from.Node, r.Op, r.Drive)}, nil
 		}
 		// Remote I/O takes its time: run it aside, so the actor keeps
@@ -176,7 +182,7 @@ func (a *mountActor) HandleCall(from gen.PID, ref gen.Ref, request any) (any, er
 		remote, pid := e.spec.Remote, a.PID()
 		go func() {
 			out := fileOp(context.Background(), remote, r)
-			a.Node().Send(pid, messageFileDone{to: from, ref: ref, reply: out})
+			a.Node().Send(pid, messageFileDone{to: from, ref: ref, drive: r.Drive, op: r.Op, reply: out})
 		}()
 		return nil, nil
 

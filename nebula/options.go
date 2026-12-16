@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net/netip"
 	"os"
+	"slices"
 	"time"
 
 	"ergo.services/ergo/gen"
@@ -91,6 +92,16 @@ type Options struct {
 
 	// Enrollment makes this node obtain its certificate from a signer.
 	Enrollment *Enrollment
+
+	// Radar reports Nebula to the radar application
+	// (ergo.services/application/radar), which must run on the node too: the
+	// readiness signal "nebula_tunnel", down while the data plane is, and
+	// Prometheus metrics for the tunnel, the enrollment and the signer. List
+	// radar before nebula in the node's Applications. Off by default.
+	Radar bool
+	// RadarInterval is how often Nebula is reported. Default:
+	// DefaultRadarInterval.
+	RadarInterval time.Duration
 
 	// newPlane replaces the Nebula data plane in tests.
 	newPlane func(Options) plane
@@ -211,8 +222,24 @@ type AuthorityOptions struct {
 	// the private ranges hosts already use.
 	Network netip.Prefix
 
-	// Store keeps the CA and the address leases. Default: NewMemoryStore().
+	// Store keeps the CA and the address leases. Default: NewMemoryStore()
+	// for a single signer. Several signers (Signers) must share one: a store
+	// they all reach, such as a database. Required then.
 	Store Store
+
+	// Signers are the nodes of every signer, this one included, when there is
+	// more than one. They elect a leader (ergo.services/actor/leader): only it
+	// issues certificates, rotates the CA and publishes the membership; the
+	// others refuse enrollments, so members try the next signer
+	// (Enrollment.Signers), and relay the leader's membership to the members
+	// that watch them. The signers must reach each other over the underlay.
+	// Default: none - this is the only signer.
+	Signers []gen.Atom
+	// MinSigners is how many signers must see each other for one to lead.
+	// Default: a majority of Signers, so two groups split apart can't both
+	// have a leader. A smaller number keeps a leader through more failures,
+	// at that risk.
+	MinSigners int
 
 	// CAName names a CA created on first start. Default: DefaultCAName.
 	CAName string
@@ -326,6 +353,10 @@ func applyDefaults(o Options) Options {
 			With("component", "nebula")
 	}
 
+	if o.RadarInterval <= 0 {
+		o.RadarInterval = DefaultRadarInterval
+	}
+
 	routes := make([]Route, len(o.Routes))
 	for i, r := range o.Routes {
 		if r.Port == 0 {
@@ -358,7 +389,11 @@ func applyDefaults(o Options) Options {
 
 	if o.Authority != nil {
 		a := *o.Authority
-		if a.Store == nil {
+		a.Signers = slices.Clone(a.Signers)
+		if len(a.Signers) > 1 && a.MinSigners == 0 {
+			a.MinSigners = len(a.Signers)/2 + 1
+		}
+		if a.Store == nil && len(a.Signers) <= 1 {
 			a.Store = NewMemoryStore()
 		}
 		if a.CAName == "" {
@@ -405,6 +440,14 @@ func validate(o Options) error {
 	}
 	if o.Authority != nil && o.Authority.Network.IsValid() == false {
 		return errors.New("nebula: Authority.Network is required")
+	}
+	if a := o.Authority; a != nil && len(a.Signers) > 1 {
+		if a.Store == nil {
+			return errors.New("nebula: several Authority.Signers need a Store they all share")
+		}
+		if a.MinSigners < 1 || a.MinSigners > len(a.Signers) {
+			return fmt.Errorf("nebula: Authority.MinSigners (%d) must be from 1 to the number of Signers (%d)", a.MinSigners, len(a.Signers))
+		}
 	}
 	if a := o.Authority; a != nil && a.Rotation != nil {
 		r := a.Rotation
