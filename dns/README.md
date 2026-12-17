@@ -3,7 +3,7 @@
 A DNS server inside an Ergo node, so programs that don't speak Ergo can find Ergo nodes and services: Prometheus, nginx, `curl`, `ssh`, a database client. It answers from what the cluster already knows:
 
 - **The registrar**: which nodes exist and where, which applications run where, with their tags and weights.
-- **An overlay network** (optional): the nodes' Nebula addresses, from the membership the [nebula](../nebula) signer publishes.
+- **An overlay network** (optional): the nodes' Nebula addresses, from the membership the [nebula](../nebula) signer publishes, or their tailnet addresses, from the nodes the [tailscale](../tailscale) application finds.
 - **Health checks**: for services, only the instances that pass their check are served.
 
 Names outside the zone can be forwarded upstream, so the server can be a machine's or a container's only resolver.
@@ -101,7 +101,13 @@ dns.CreateApp(dns.Options{
 
 The node subscribes to the event and keeps the last addresses if the publisher goes away, until it's back. A node on the overlay is answered with its overlay address, and other nodes from the registrar. With an overlay, the node names work even without a registrar that knows the cluster.
 
-`Overlay` takes any event, and a function that reads `map[node][]netip.Addr` from its messages, so it isn't tied to Nebula.
+`Overlay` takes any event, and a function that reads `map[node][]netip.Addr` from its messages, so it isn't tied to Nebula. With [Tailscale](../tailscale), use the nodes' tailnet addresses:
+
+```go
+dns.CreateApp(dns.Options{
+    Overlay: &dns.Overlay{Event: tailscale.PeersOn("worker1@host1"), Addrs: tailscale.PeerAddrs},
+})
+```
 
 ## Forwarding
 

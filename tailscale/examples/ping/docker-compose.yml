@@ -1,0 +1,60 @@
+# Headscale on both networks, and a node on each. The nodes can't reach each
+# other (each makes the other network unreachable), only Headscale: their
+# calls go over Tailscale, relayed by Headscale's DERP server. alice runs
+# Tailscale in userspace; bob on a tun device.
+name: tailscale-ping
+
+x-node: &node
+  build:
+    context: ../..
+    dockerfile: examples/ping/Dockerfile
+  image: tailscale-ping
+  volumes: ["keys:/keys:ro"]
+  depends_on: [headscale]
+  entrypoint: ["sh", "-c", "ip route add unreachable $$UNREACHABLE && exec ping-tailscale \"$$@\"", "--"]
+  # For the unreachable route. Tailscale itself only needs it with -tun.
+  cap_add: [NET_ADMIN]
+
+services:
+  headscale:
+    image: headscale/headscale:0.29.8-debug # the -debug image has a shell
+    hostname: headscale
+    entrypoint: ["sh", "-c"]
+    # Serve, then create a user and a reusable pre-auth key for the nodes.
+    command:
+      - |
+        headscale serve &
+        until headscale users list >/dev/null 2>&1; do sleep 0.5; done
+        headscale users create ping >/dev/null 2>&1 || true
+        headscale preauthkeys create --user 1 --reusable --ephemeral --expiration 24h > /keys/authkey.tmp
+        mv /keys/authkey.tmp /keys/authkey
+        wait
+    volumes:
+      - ./headscale.yaml:/etc/headscale/config.yaml:ro
+      - keys:/keys
+    networks: [left, right]
+
+  # TS_DEBUG_USE_DERP_HTTP: Headscale's embedded DERP runs on its plain HTTP
+  # port.
+  alice:
+    <<: *node
+    hostname: alice
+    environment: { TS_DEBUG_USE_DERP_HTTP: "1", UNREACHABLE: 10.211.0.0/24 }
+    networks: [left]
+
+  bob:
+    <<: *node
+    hostname: bob
+    environment: { TS_DEBUG_USE_DERP_HTTP: "1", UNREACHABLE: 10.210.0.0/24 }
+    command: ["-tun"]
+    devices: ["/dev/net/tun:/dev/net/tun"]
+    networks: [right]
+
+volumes:
+  keys:
+
+networks:
+  left:
+    ipam: { config: [{ subnet: 10.210.0.0/24 }] }
+  right:
+    ipam: { config: [{ subnet: 10.211.0.0/24 }] }
