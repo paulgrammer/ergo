@@ -1,0 +1,35 @@
+# Three nodes of a replicated key-value store: the raft application's
+# built-in store, in one group "kv". Each node keeps its log in a volume, and
+# serves the HTTP API on its own port: 9081, 9082 and 9083.
+name: raft-kv
+
+x-node: &node
+  build:
+    context: ../..
+    dockerfile: examples/kv/Dockerfile
+  image: raft-kv
+  command: ["-peers", "kv@kv1,kv@kv2,kv@kv3", "-dir", "/data"]
+
+services:
+  kv1:
+    <<: *node
+    hostname: kv1
+    ports: ["9081:8080"]
+    volumes: ["kv1:/data"]
+
+  kv2:
+    <<: *node
+    hostname: kv2
+    ports: ["9082:8080"]
+    volumes: ["kv2:/data"]
+
+  kv3:
+    <<: *node
+    hostname: kv3
+    ports: ["9083:8080"]
+    volumes: ["kv3:/data"]
+
+volumes:
+  kv1:
+  kv2:
+  kv3:
