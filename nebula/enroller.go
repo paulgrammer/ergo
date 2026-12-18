@@ -1,7 +1,11 @@
 package nebula
 
 import (
+	"errors"
 	"fmt"
+	"net/netip"
+	"slices"
+	"sync"
 	"time"
 
 	"ergo.services/ergo/act"
@@ -22,7 +26,8 @@ type enroller struct {
 
 	options    Enrollment
 	plane      plane
-	signer     gen.Atom // the signer that issued the current credentials
+	unsafe     *unsafeNetworks // set at run time by SetUnsafeNetworks
+	signer     gen.Atom        // the signer that issued the current credentials
 	enrolled   bool
 	creds      Credentials
 	membership *Membership
@@ -55,6 +60,18 @@ func (e *enroller) Init(args ...any) error {
 	}
 	e.options = options
 	e.plane = p
+	if len(args) > 2 {
+		if u, ok := args[2].(*unsafeNetworks); ok {
+			e.unsafe = u
+		}
+	}
+	if e.unsafe == nil {
+		e.unsafe = &unsafeNetworks{}
+	}
+	// A restarted enroller keeps the networks set at run time.
+	if networks, ok := e.unsafe.get(); ok {
+		e.options.UnsafeNetworks = networks
+	}
 	if e.options.now == nil {
 		e.options.now = time.Now
 	}
@@ -126,10 +143,93 @@ func (e *enroller) HandleEvent(message gen.MessageEvent) error {
 }
 
 func (e *enroller) HandleCall(from gen.PID, ref gen.Ref, request any) (any, error) {
-	if _, ok := request.(requestInspect); ok {
+	switch r := request.(type) {
+	case requestInspect:
 		return e.HandleInspect(from), nil
+	case requestSetUnsafe:
+		if err := e.setUnsafe(r.networks); err != nil {
+			return err, nil
+		}
+		return true, nil
 	}
 	return gen.ErrUnsupported, nil
+}
+
+// setUnsafe replaces the unsafe networks this node asks to be a gateway for,
+// and renews the certificate right away so it carries them. A signer that
+// refuses leaves the current certificate and networks in place. Before the
+// first enrollment, or while one is being retried, the networks are only
+// recorded: the next attempt asks for them.
+func (e *enroller) setUnsafe(networks []netip.Prefix) error {
+	masked := make([]netip.Prefix, 0, len(networks))
+	for _, n := range networks {
+		if n.IsValid() == false {
+			return errors.New("nebula: SetUnsafeNetworks: invalid network")
+		}
+		if m := n.Masked(); slices.Contains(masked, m) == false {
+			masked = append(masked, m)
+		}
+	}
+	previous := e.options.UnsafeNetworks
+	e.options.UnsafeNetworks = masked
+	if e.enrolled == false || e.retrying {
+		e.unsafe.set(masked)
+		return nil
+	}
+	if sameNetworks(previous, masked) && sameNetworks(prefixesOf(e.creds.Unsafe), masked) {
+		return nil
+	}
+	creds, signer, err := e.request()
+	if err != nil {
+		e.options.UnsafeNetworks = previous
+		return fmt.Errorf("nebula: SetUnsafeNetworks: %w", err)
+	}
+	e.unsafe.set(masked)
+	e.accept(signer, creds, true)
+	return nil
+}
+
+// unsafeNetworks holds the unsafe networks set at run time, so the enroller
+// keeps them when its supervisor restarts it.
+type unsafeNetworks struct {
+	mu       sync.Mutex
+	isSet    bool
+	networks []netip.Prefix
+}
+
+func (u *unsafeNetworks) set(networks []netip.Prefix) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.isSet = true
+	u.networks = slices.Clone(networks)
+}
+
+func (u *unsafeNetworks) get() ([]netip.Prefix, bool) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return slices.Clone(u.networks), u.isSet
+}
+
+func sameNetworks(a, b []netip.Prefix) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for _, n := range a {
+		if slices.Contains(b, n.Masked()) == false {
+			return false
+		}
+	}
+	return true
+}
+
+func prefixesOf(networks []string) []netip.Prefix {
+	var out []netip.Prefix
+	for _, s := range networks {
+		if p, err := netip.ParsePrefix(s); err == nil {
+			out = append(out, p.Masked())
+		}
+	}
+	return out
 }
 
 func (e *enroller) HandleCallName(name gen.Atom, from gen.PID, ref gen.Ref, request any) (any, error) {
@@ -189,10 +289,19 @@ func (e *enroller) checkRenewal() {
 }
 
 func (e *enroller) enroll(renew bool) {
+	creds, signer, err := e.request()
+	if err != nil {
+		e.retry(err, renew)
+		return
+	}
+	e.accept(signer, creds, renew)
+}
+
+// request asks the signers, in order, for a certificate.
+func (e *enroller) request() (Credentials, gen.Atom, error) {
 	key, err := e.plane.publicKey()
 	if err != nil {
-		e.retry(fmt.Errorf("public key: %w", err), renew)
-		return
+		return Credentials{}, "", fmt.Errorf("public key: %w", err)
 	}
 	req := EnrollRequest{
 		Node:      e.Node().Name(),
@@ -225,10 +334,9 @@ func (e *enroller) enroll(renew bool) {
 			lastErr = fmt.Errorf("%s: %s", s, resp.Error)
 			continue
 		}
-		e.accept(s, resp.Credentials, renew)
-		return
+		return resp.Credentials, s, nil
 	}
-	e.retry(lastErr, renew)
+	return Credentials{}, "", lastErr
 }
 
 func (e *enroller) accept(signer gen.Atom, creds Credentials, renew bool) {

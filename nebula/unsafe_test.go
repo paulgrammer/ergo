@@ -100,11 +100,15 @@ func TestRender_UnsafeRoutes(t *testing.T) {
 		t.Errorf("several gateways: %v", two)
 	}
 
-	// The default firewall lets a gateway forward: inbound rules cover the
-	// unsafe networks too.
+	// The default firewall lets a gateway forward both ways: inbound rules
+	// cover the unsafe networks as destinations, outbound ones as sources.
 	in, _ := get(m, "firewall", "inbound").([]any)
 	if len(in) != 1 || in[0].(map[string]any)["local_cidr"] != "any" {
 		t.Errorf("inbound: %v", in)
+	}
+	out, _ := get(m, "firewall", "outbound").([]any)
+	if len(out) != 1 || out[0].(map[string]any)["local_cidr"] != "any" {
+		t.Errorf("outbound: %v", out)
 	}
 
 	if m := renderMap(t, Options{TunDisabled: true, UnsafeRoutes: []UnsafeRoute{{Route: "10.2.0.0/24", Via: []string{"100.64.0.3"}}}}); get(m, "tun", "unsafe_routes") != nil {

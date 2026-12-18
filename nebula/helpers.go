@@ -3,6 +3,7 @@ package nebula
 import (
 	"errors"
 	"net/netip"
+	"slices"
 
 	"ergo.services/ergo/gen"
 )
@@ -44,6 +45,22 @@ func Peers(process gen.Process) ([]Peer, error) {
 // apply them without dropping tunnels.
 func Reload(process gen.Process) error {
 	_, err := call(process, nameTunnel, requestReload{})
+	return err
+}
+
+// SetUnsafeNetworks replaces the non-Nebula networks the local node is a
+// gateway for (Enrollment.UnsafeNetworks) while it runs. The node renews its
+// certificate with them right away; the new certificate is applied in place,
+// and the signer publishes the change, so members with
+// Enrollment.RouteUnsafe route the networks through this node. Each network
+// must lie within the signer's AuthorityOptions.UnsafeNetworks; a refused
+// request leaves the current certificate as it is. An empty list removes
+// them all. It needs Enrollment, and holds until the application stops.
+func SetUnsafeNetworks(process gen.Process, networks []netip.Prefix) error {
+	_, err := call(process, nameEnroller, requestSetUnsafe{networks: slices.Clone(networks)})
+	if errors.Is(err, ErrNotRunning) {
+		return errors.New("nebula: SetUnsafeNetworks needs Enrollment and the application running")
+	}
 	return err
 }
 

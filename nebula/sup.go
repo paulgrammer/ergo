@@ -31,6 +31,8 @@ func (s *nebulaSup) Init(args ...any) (act.SupervisorSpec, error) {
 	// One data plane for the life of the application: a restarted tunnel actor
 	// starts it again, and the enroller keeps the key it generated.
 	p := options.newPlane(options)
+	// The unsafe networks SetUnsafeNetworks sets outlive a restarted enroller.
+	unsafe := &unsafeNetworks{}
 
 	// The signer comes first, so a node that enrolls with itself finds it. The
 	// tunnel comes before the enroller, so credentials have somewhere to go.
@@ -59,7 +61,7 @@ func (s *nebulaSup) Init(args ...any) (act.SupervisorSpec, error) {
 		children = append(children, act.SupervisorChildSpec{
 			Name:    nameEnroller,
 			Factory: factoryEnroller,
-			Args:    []any{*options.Enrollment, p},
+			Args:    []any{*options.Enrollment, p, unsafe},
 		})
 	}
 

@@ -171,6 +171,7 @@ func (t *tunnel) HandleInspect(from gen.PID, item ...string) map[string]string {
 		"state":         info.State.String(),
 		"since":         info.Since.Format(time.RFC3339),
 		"addrs":         strings.Join(info.Addrs, ","),
+		"unsafe":        strings.Join(info.Unsafe, ","),
 		"groups":        strings.Join(info.Groups, ","),
 		"peers":         fmt.Sprintf("%d", len(t.plane.peers())),
 		"routes":        strings.Join(t.routes, ","),

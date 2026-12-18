@@ -196,6 +196,9 @@ func (e *engine) info() Info {
 	for _, n := range host.Networks() {
 		info.Addrs = append(info.Addrs, n.String())
 	}
+	for _, n := range host.UnsafeNetworks() {
+		info.Unsafe = append(info.Unsafe, n.String())
+	}
 	return info
 }
 

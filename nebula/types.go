@@ -37,6 +37,9 @@ type Info struct {
 	Addrs []string
 	// Groups are the certificate's groups.
 	Groups []string
+	// Unsafe are the non-Nebula networks the certificate makes this host a
+	// gateway for, e.g. "10.244.1.0/24".
+	Unsafe []string
 	// State is whether the data plane is up.
 	State State
 	// Since is when State last changed.

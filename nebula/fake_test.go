@@ -79,7 +79,7 @@ func (f *fakePlane) info() Info {
 	defer f.mu.Unlock()
 	if len(f.applied) > 0 {
 		c := f.applied[len(f.applied)-1]
-		return Info{Name: string(c.Node), Addrs: []string{c.Addr}, Groups: c.Groups}
+		return Info{Name: string(c.Node), Addrs: []string{c.Addr}, Groups: c.Groups, Unsafe: c.Unsafe}
 	}
 	return Info{Name: "fake-host", Addrs: []string{"100.64.0.9/24"}, Groups: []string{"g"}}
 }

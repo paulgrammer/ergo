@@ -1,5 +1,7 @@
 package nebula
 
+import "net/netip"
+
 // requestInfo asks the tunnel actor for its Info. It crosses the wire when
 // Lookup targets a remote node.
 type requestInfo struct {
@@ -9,6 +11,11 @@ type requestInfo struct {
 
 // requestPeers asks the tunnel actor for its current peers.
 type requestPeers struct{}
+
+// requestSetUnsafe asks the enroller to renew with other unsafe networks.
+type requestSetUnsafe struct {
+	networks []netip.Prefix
+}
 
 // requestReload asks the tunnel actor to reload Nebula's configuration.
 type requestReload struct{}

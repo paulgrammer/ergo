@@ -315,21 +315,26 @@ type FirewallRule struct {
 	Group  string
 	Groups []string
 	CIDR   string
-	// LocalCIDR selects the destination on this host: its Nebula address by
+	// LocalCIDR selects the address on this host - the destination of an
+	// inbound packet, the source of an outbound one: its Nebula address by
 	// default, or an unsafe network it is a gateway for. FirewallAny matches
-	// both.
+	// both. A gateway's outbound rules need it too, for the traffic from its
+	// unsafe networks.
 	LocalCIDR string
 }
 
 // AllowAll is the default firewall: any traffic to and from any Nebula host.
+//
+// Both directions also cover a gateway's unsafe networks (LocalCIDR any):
+// inbound, the traffic it forwards into them; outbound, the traffic from
+// them it forwards into Nebula. Without a LocalCIDR a rule only matches
+// the host's own Nebula address once its certificate carries unsafe
+// networks.
 func AllowAll() *Firewall {
-	any := FirewallRule{Port: FirewallAny, Proto: FirewallAny, Host: FirewallAny}
-	// Inbound also covers traffic a gateway forwards to its unsafe networks.
-	in := any
-	in.LocalCIDR = FirewallAny
+	any := FirewallRule{Port: FirewallAny, Proto: FirewallAny, Host: FirewallAny, LocalCIDR: FirewallAny}
 	return &Firewall{
 		Outbound: []FirewallRule{any},
-		Inbound:  []FirewallRule{in},
+		Inbound:  []FirewallRule{any},
 	}
 }
 

@@ -123,10 +123,11 @@ func (a *MyActor) HandleEvent(ev gen.MessageEvent) error {
 ```
 
 ```go
-nebula.GetInfo(process)          // this node's Info (name, addresses, groups, state)
+nebula.GetInfo(process)          // this node's Info (name, addresses, groups, unsafe networks, state)
 nebula.Lookup(process, node)     // another node's Info, over Ergo
 nebula.Peers(process)            // current tunnels: direct (underlay address) or relayed
 nebula.Reload(process)           // re-read configured PKI files
+nebula.SetUnsafeNetworks(process, networks) // renew as a gateway to other networks (see Unsafe routes)
 nebula.Monitor(process) / Link   // subscribe to the state event
 nebula.MembershipOn(signer)      // the signer's membership event, for MonitorEvent
 nebula.MemberAddrs(message)      // members' Nebula addresses from a Membership
@@ -264,9 +265,11 @@ Enrollment: &nebula.Enrollment{Signers: signers, RouteUnsafe: true},
 |---|---|
 | Sign the network into the gateway's certificate | The signer, for networks within `AuthorityOptions.UnsafeNetworks` (a request for anything else is refused; `Authorize` sees the request too) |
 | Add `tun.unsafe_routes` on the other hosts | `RouteUnsafe`: from the membership, updated in place as gateways come and go. Several gateways to one network are balanced. |
-| Firewall rules with `local_cidr` on the gateway | `AllowAll()` already covers it. With your own rules, set `LocalCIDR` to the network (or `FirewallAny`) on the inbound rules that should reach it. |
+| Firewall rules with `local_cidr` on the gateway | `AllowAll()` already covers it, both ways. With your own rules, set `LocalCIDR` to the network (or `FirewallAny`) on the inbound rules that should reach it, and on the outbound rules for traffic from it (a gateway whose network starts connections, as pods do). |
 | `net.ipv4.ip_forward=1` on the gateway | `Gateway`. Where `/proc/sys` is read-only (containers), set the sysctl on the container instead. |
 | Masquerade, or a route back on the LAN | `Gateway.Masquerade`: an nftables rule over netlink (no `iptables` binary), in its own table, removed when Nebula stops |
+
+To change a gateway's networks while it runs, call `nebula.SetUnsafeNetworks(process, networks)` on it: it renews its certificate with them at once (the signer must allow them), applies it in place, and the membership carries the change to the members with `RouteUnsafe`. `Info.Unsafe` shows the networks the current certificate carries. With the default firewall (`AllowAll()`), traffic between members' unsafe networks passes on both sides once the certificates carry them; existing tunnels pick a new certificate up on their next re-handshake. The [cni application](../cni) uses this to route each node's pod subnet.
 
 The gateway needs `CAP_NET_ADMIN`. Configured-PKI nodes can use `Options.UnsafeRoutes` for static routes, with certificates signed with unsafe networks elsewhere.
 
