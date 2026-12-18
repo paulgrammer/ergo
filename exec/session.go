@@ -3,7 +3,7 @@ package exec
 import (
 	"bytes"
 	"fmt"
-	"os"
+	"io"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -21,9 +21,12 @@ type session struct {
 	options Options
 	plan    plan
 	caller  gen.PID
-	proc    *proc
+	mode    sessionMode
+	proc    proc
 	credit  *credit
 	input   *inputQueue
+	// For Run: the output collected.
+	stdout, stderr *capped
 
 	callerGone bool
 	stopping   string // why the session ended the command
@@ -32,31 +35,97 @@ type session struct {
 	bytesIn    uint64 // input from it
 }
 
+// sessionMode says what a session is for. A command on the node starts as
+// the session does; one in a container once the session runs, as the
+// runtime may pull an image first, and the session tells the manager
+// whether it started.
+type sessionMode struct {
+	// ospid gets a command's process ID on the node.
+	ospid *int
+	// run: for Run, of a command in a container. The session collects the
+	// output, and sends the Result to the manager, which answers to and
+	// ref.
+	run bool
+	to  gen.PID
+	ref gen.Ref
+}
+
 func factorySession() gen.ProcessBehavior {
 	return &session{}
 }
 
 func (s *session) Init(args ...any) error {
-	s.options, s.plan, s.caller = args[0].(Options), args[1].(plan), args[2].(gen.PID)
-	p, err := startProc(s.plan)
-	if err != nil {
-		return err
-	}
-	s.proc = p
-	s.started = time.Now()
-	*args[3].(*int) = p.pid()
+	s.options, s.plan, s.caller, s.mode = args[0].(Options), args[1].(plan), args[2].(gen.PID), args[3].(sessionMode)
 	s.credit = newCredit(s.options.Window)
 	s.input = newInputQueue(s.options.Window)
+	if s.plan.host() {
+		p, err := startProc(s.plan)
+		if err != nil {
+			return err
+		}
+		s.proc = p
+		s.started = time.Now()
+		*s.mode.ospid = p.pid()
+	}
 	// The goroutines start once the session can receive their messages.
 	return s.Send(s.PID(), messageBegin{})
+}
+
+// startContainer starts a command in a container.
+func (s *session) startContainer() error {
+	// A session may get input any time; a Run has what it's given.
+	stdin := s.mode.run == false || len(s.plan.stdin) > 0
+	if s.plan.image != "" {
+		p, err := startPodProc(s, s.plan, stdin, s.options.KillGrace)
+		if err != nil {
+			return err
+		}
+		s.proc = p
+	} else {
+		p, err := startContainerProc(s, s.plan, stdin)
+		if err != nil {
+			return err
+		}
+		s.proc = p
+	}
+	s.started = time.Now()
+	return nil
 }
 
 func (s *session) HandleMessage(from gen.PID, message any) error {
 	switch m := message.(type) {
 	case messageBegin:
+		if s.proc == nil {
+			err := s.startContainer()
+			if err != nil {
+				err = fmt.Errorf("exec: %s: %w", s.plan.label, err)
+			}
+			var tell error
+			if s.mode.run {
+				if err != nil {
+					tell = s.Send(s.Parent(), messageRunDone{to: s.mode.to, ref: s.mode.ref, err: err, metric: s.plan.metric})
+				}
+			} else {
+				tell = s.Send(s.Parent(), messageStarted{err: err})
+			}
+			if tell != nil {
+				s.Log().Warning("tell the manager: %s", tell)
+			}
+			if err != nil {
+				return gen.TerminateReasonNormal
+			}
+		}
 		s.begin()
 		return nil
 	case messageChunk:
+		if s.mode.run {
+			out := s.stdout
+			if m.stderr {
+				out = s.stderr
+			}
+			_, _ = out.Write(m.data) // never fails: it drops what's past MaxOutput
+			return nil
+		}
 		if s.callerGone {
 			s.credit.give(len(m.data)) // nobody to wait for: keep reading
 			return nil
@@ -67,6 +136,23 @@ func (s *session) HandleMessage(from gen.PID, message any) error {
 		}
 		return nil
 	case messageDone:
+		if s.mode.run {
+			r := Result{
+				Code: m.code, Signal: m.signal,
+				Stdout: s.stdout.buf.Bytes(), Stderr: s.stderr.buf.Bytes(),
+				Truncated: s.stdout.truncated || s.stderr.truncated,
+				TimedOut:  s.stopping == "timed out",
+				Duration:  time.Since(s.started),
+			}
+			var err error
+			if m.err != nil && s.stopping == "" {
+				err = fmt.Errorf("exec: %s: %w", s.plan.label, m.err)
+			}
+			if err := s.Send(s.Parent(), messageRunDone{to: s.mode.to, ref: s.mode.ref, result: r, err: err, metric: s.plan.metric}); err != nil {
+				s.Log().Warning("tell the manager: %s", err)
+			}
+			return gen.TerminateReasonNormal
+		}
 		if s.options.Radar {
 			r := result(m.code, m.signal, s.stopping == "timed out")
 			if m.err != nil {
@@ -100,6 +186,9 @@ func (s *session) HandleMessage(from gen.PID, message any) error {
 		s.Log().Warning("%s may not control session %s", from, s.PID())
 		return nil
 	}
+	if s.proc == nil {
+		return nil // not started yet
+	}
 	switch m := message.(type) {
 	case messageAck:
 		s.credit.give(m.Bytes)
@@ -125,16 +214,21 @@ func (s *session) HandleMessage(from gen.PID, message any) error {
 }
 
 func (s *session) begin() {
-	if err := s.MonitorPID(s.caller); err != nil {
+	if s.mode.run {
+		// The output is collected, up to MaxOutput.
+		s.stdout, s.stderr = &capped{max: s.options.MaxOutput}, &capped{max: s.options.MaxOutput}
+		s.credit.unlimited()
+	} else if err := s.MonitorPID(s.caller); err != nil {
 		s.lostCaller()
 	}
 	if s.plan.timeout > 0 {
 		s.SendAfter(s.PID(), messageTimeout{}, s.plan.timeout)
 	}
 	node, pid := s.Node(), s.PID()
-	readers := make([]*reader, len(s.proc.outs))
+	outs := s.proc.outputs()
+	readers := make([]*reader, len(outs))
 	var wg sync.WaitGroup
-	for i, f := range s.proc.outs {
+	for i, f := range outs {
 		r := &reader{f: f, stderr: i == 1, lines: s.plan.lines, credit: s.credit, node: node, to: pid}
 		readers[i] = r
 		wg.Add(1)
@@ -143,7 +237,20 @@ func (s *session) begin() {
 			r.run(min(chunkSize, s.options.Window))
 		}()
 	}
-	go s.input.run(s.proc)
+	if s.mode.run {
+		go func(p proc, stdin []byte) {
+			// A command that doesn't read its input fails the write: it
+			// ends as it does.
+			if len(stdin) > 0 {
+				if _, err := p.write(stdin); err != nil {
+					return
+				}
+			}
+			_ = p.closeInput()
+		}(s.proc, s.plan.stdin)
+	} else {
+		go s.input.run(s.proc)
+	}
 
 	p := s.proc
 	go func() {
@@ -165,9 +272,7 @@ func (s *session) begin() {
 				break drain
 			case <-tick.C:
 				if idleSince(readers, exited) > drainAfterExit {
-					for _, f := range p.outs {
-						f.Close()
-					}
+					p.closeOutputs()
 					<-finished
 					break drain
 				}
@@ -200,6 +305,13 @@ func (s *session) Terminate(reason error) {
 	if s.proc == nil {
 		return
 	}
+	if pp, ok := s.proc.(*podProc); ok && reason == gen.TerminateReasonShutdown {
+		// The application stops: cri removes the pod as it stops too.
+		pp.release(false)
+		s.credit.unlimited()
+		s.input.end()
+		return
+	}
 	// Whatever the command left running goes with the session.
 	s.proc.kill()
 	s.credit.unlimited()
@@ -210,7 +322,7 @@ func (s *session) Terminate(reason error) {
 // reader sends a stream's output to its session, as the caller's
 // acknowledgements allow.
 type reader struct {
-	f      *os.File
+	f      io.Reader
 	stderr bool
 	lines  bool // send whole lines
 	credit *credit
@@ -360,7 +472,7 @@ func (q *inputQueue) end() {
 	q.cond.Signal()
 }
 
-func (q *inputQueue) run(p *proc) {
+func (q *inputQueue) run(p proc) {
 	for {
 		q.mu.Lock()
 		for len(q.queue) == 0 && q.closed == false && q.ended == false {
@@ -386,11 +498,17 @@ func (q *inputQueue) run(p *proc) {
 }
 
 func (s *session) HandleInspect(from gen.PID, item ...string) map[string]string {
+	pid := 0
+	if s.proc != nil {
+		pid = s.proc.pid()
+	}
 	return map[string]string{
 		"command":   s.plan.label,
 		"tag":       s.plan.tag,
 		"caller":    s.caller.String(),
-		"pid":       fmt.Sprint(s.proc.pid()),
+		"image":     s.plan.image,
+		"container": s.plan.container,
+		"pid":       fmt.Sprint(pid),
 		"tty":       fmt.Sprint(s.plan.tty),
 		"started":   s.started.Format(time.RFC3339),
 		"bytes_out": fmt.Sprint(s.bytesOut),

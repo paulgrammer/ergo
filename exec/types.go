@@ -4,6 +4,7 @@ import (
 	"time"
 
 	"ergo.services/ergo/gen"
+	"github.com/paulgrammer/ergo/cri"
 )
 
 // Cmd says what to run. Give exactly one of Name, Argv, Script and Shell.
@@ -24,6 +25,20 @@ type Cmd struct {
 	// Not for named commands.
 	Env []string
 	Dir string
+
+	// Image runs the command in a new pod from this image, which is removed
+	// afterwards, as `docker run --rm` does: Argv replaces the image's
+	// entrypoint, Script and Shell run /bin/sh. Mounts and Privileged apply
+	// to its container. Container runs the command in a running container
+	// that the cri application manages, as "pod/container", or "pod" for a
+	// pod's only container, as `docker exec` does; its Dir and Env are its
+	// own. Give at most one: neither runs the command on the node. Both need
+	// the node's Options.Containers, and Options.Anything as Argv does; a
+	// named command has its own. A Shell in a container has a terminal.
+	Image      string
+	Container  string
+	Mounts     []cri.Mount
+	Privileged bool
 
 	// Stdin is the input for Run. Sessions take theirs with Write.
 	Stdin []byte
@@ -91,7 +106,11 @@ type SessionInfo struct {
 	Caller  gen.PID
 	Command string
 	TTY     bool
-	// OSPID is the command's process ID on the node.
+	// Image and Container are where the command runs, as in Cmd: empty on
+	// the node.
+	Image     string
+	Container string
+	// OSPID is the command's process ID on the node; 0 in a container.
 	OSPID   int
 	Started time.Time
 }

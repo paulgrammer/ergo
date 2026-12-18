@@ -3,12 +3,17 @@
 //
 //	ops host     a node that runs commands for others (exec@<hostname>). It
 //	             defines "uptime" and "disk" for every node, "top" (in a
-//	             terminal) for ops@ only, and lets ops@ run anything.
+//	             terminal) for ops@ only, and lets ops@ run anything. With
+//	             -containers, it runs containerd's cri application too, with
+//	             a pod "box" (busybox), and commands in containers.
 //	ops monitor  a node that runs "uptime" on the hosts every few seconds.
 //	             It may only run named commands: its one attempt at a
 //	             shell line is refused.
-//	ops shell    attach this terminal to a shell on a host.
-//	ops run      run a command line on a host, streaming its output.
+//	ops shell    attach this terminal to a shell on a host, or in a
+//	             container (-container pod/container) or a new pod from an
+//	             image (-image).
+//	ops run      run a command line on a host, streaming its output; in a
+//	             container or an image too.
 //	ops cmd      run a named command on a host.
 //	ops list     list a host's sessions.
 //
@@ -30,14 +35,15 @@ import (
 	"ergo.services/ergo/gen"
 	"golang.org/x/term"
 
+	"github.com/paulgrammer/ergo/cri"
 	"github.com/paulgrammer/ergo/exec"
 )
 
 const usage = `usage:
-  ops host
+  ops host    [-containers]
   ops monitor -hosts exec@host-a,exec@host-b
-  ops shell [-node exec@host-a]
-  ops run   [-node exec@host-a] [-t] -- command [args...]
+  ops shell [-node exec@host-a] [-container pod/container | -image ref]
+  ops run   [-node exec@host-a] [-container pod/container | -image ref] [-t] -- command [args...]
   ops cmd   [-node exec@host-a] [-t] name [args...]
   ops list  [-node exec@host-a]
 `
@@ -52,23 +58,30 @@ func main() {
 	target := fs.String("node", "exec@host-a", "the host's node name")
 	hosts := fs.String("hosts", "exec@host-a,exec@host-b", "hosts to watch (monitor)")
 	tty := fs.Bool("t", false, "run in a terminal (run, cmd)")
+	image := fs.String("image", "", "run in a new pod from this image (shell, run)")
+	container := fs.String("container", "", "run in a running container, as pod/container or pod (shell, run)")
+	containers := fs.Bool("containers", false, "run commands in containers too, with containerd (host)")
 	verbose := fs.Bool("v", false, "show Ergo's logs")
 	_ = fs.Parse(args) // ExitOnError: it exits rather than return an error
 
 	switch mode {
 	case "host":
-		host(*verbose)
+		host(*verbose, *containers)
 	case "monitor":
 		monitor(strings.Split(*hosts, ","))
 	case "shell", "run", "cmd", "list":
-		os.Exit(client(mode, gen.Atom(*target), fs.Args(), *tty, *verbose))
+		where := exec.Cmd{Image: *image, Container: *container}
+		os.Exit(client(mode, gen.Atom(*target), fs.Args(), where, *tty, *verbose))
 	default:
 		fmt.Fprint(os.Stderr, usage)
 		os.Exit(2)
 	}
 }
 
-func host(verbose bool) {
+// busybox is the image of the host's pod "box", and of its "date" command.
+const busybox = "docker.io/library/busybox:1.36"
+
+func host(verbose, containers bool) {
 	hostname, _ := os.Hostname()
 	options := exec.Options{
 		Commands: map[string]exec.Command{
@@ -83,14 +96,28 @@ func host(verbose bool) {
 		Anything: &exec.Access{Run: []string{"^ops@"}},
 		Shell:    []string{"/bin/bash", "-l"},
 	}
-	node := startNode("exec@"+hostname, options, true, gen.LogLevelInfo)
+	var apps []gen.ApplicationBehavior
+	if containers {
+		// cri keeps a pod "box" running, for -container box; exec runs
+		// commands in it and in new pods from images.
+		apps = append(apps, cri.CreateApp(cri.Options{
+			Pods: []cri.Pod{{
+				Name:       "box",
+				Containers: []cri.Container{{Name: "busybox", Image: busybox, Command: []string{"sleep", "86400"}}},
+			}},
+		}))
+		options.Containers = true
+		// A named command in a pod of its own, for every node.
+		options.Commands["date"] = exec.Command{Image: busybox, Argv: []string{"date", "-u"}}
+	}
+	node := startNode("exec@"+hostname, options, true, gen.LogLevelInfo, apps...)
 	node.Wait()
 }
 
-// startNode starts a node with the exec application. Hosts accept
-// connections; the others only reach out.
-func startNode(name string, options exec.Options, accept bool, level gen.LogLevel) gen.Node {
-	nopt := gen.NodeOptions{Applications: []gen.ApplicationBehavior{exec.CreateApp(options)}}
+// startNode starts a node with the exec application, after apps. Hosts
+// accept connections; the others only reach out.
+func startNode(name string, options exec.Options, accept bool, level gen.LogLevel, apps ...gen.ApplicationBehavior) gen.Node {
+	nopt := gen.NodeOptions{Applications: append(apps, exec.CreateApp(options))}
 	nopt.Log.Level = level
 	nopt.Log.DefaultLogger.DisableBanner = !accept && level == gen.LogLevelDisabled
 	nopt.Network.Cookie = "exec-example"
@@ -174,7 +201,7 @@ func (w *watcher) HandleMessage(from gen.PID, message any) error {
 
 // The client.
 
-func client(mode string, target gen.Atom, args []string, tty, verbose bool) int {
+func client(mode string, target gen.Atom, args []string, where exec.Cmd, tty, verbose bool) int {
 	hostname, _ := os.Hostname()
 	level := gen.LogLevelDisabled
 	if verbose {
@@ -188,7 +215,7 @@ func client(mode string, target gen.Atom, args []string, tty, verbose bool) int 
 		return list(node, target)
 	}
 
-	cmd := exec.Cmd{TTY: tty}
+	cmd := exec.Cmd{TTY: tty, Image: where.Image, Container: where.Container}
 	stdinTTY := term.IsTerminal(int(os.Stdin.Fd()))
 	switch mode {
 	case "shell":
@@ -307,7 +334,14 @@ func (l *lister) HandleMessage(from gen.PID, message any) error {
 		return gen.TerminateReasonNormal
 	}
 	for _, s := range sessions {
-		fmt.Printf("%-24s pid %-7d since %s  tty=%-5v %s\n", s.Caller.Node, s.OSPID, s.Started.Format(time.TimeOnly), s.TTY, s.Command)
+		in := ""
+		switch {
+		case s.Image != "":
+			in = "  (image " + s.Image + ")"
+		case s.Container != "":
+			in = "  (container " + s.Container + ")"
+		}
+		fmt.Printf("%-24s pid %-7d since %s  tty=%-5v %s%s\n", s.Caller.Node, s.OSPID, s.Started.Format(time.TimeOnly), s.TTY, s.Command, in)
 	}
 	l.done <- 0
 	return gen.TerminateReasonNormal

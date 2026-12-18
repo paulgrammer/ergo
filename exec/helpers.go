@@ -29,12 +29,16 @@ func Run(process gen.Process, cmd Cmd) (Result, error) {
 
 // RunOn runs a command on node and returns once it has ended. A non-zero
 // exit code isn't an error: see Result.Code. It waits for Cmd.Timeout (or
-// DefaultRunTimeout without one) and DefaultCallTimeout more: set Timeout
-// for a command the node lets run longer.
+// DefaultRunTimeout without one) and DefaultCallTimeout more, and
+// DefaultImageWait more with an Image: set Timeout for a command the node
+// lets run longer.
 func RunOn(process gen.Process, node gen.Atom, cmd Cmd) (Result, error) {
 	wait := cmd.Timeout
 	if wait <= 0 {
 		wait = DefaultRunTimeout
+	}
+	if cmd.Image != "" {
+		wait += DefaultImageWait
 	}
 	r, err := call(process, node, requestRun{Cmd: cmd}, DefaultCallTimeout+int((wait+time.Second-1)/time.Second))
 	return r.Result, err
@@ -49,9 +53,14 @@ func Start(process gen.Process, cmd Cmd) (gen.PID, error) {
 // process. The process gets the command's output as Output messages, to
 // acknowledge with Ack, and an Exited message at the end. It sends input
 // with Write and CloseStdin, and controls the command with Signal and
-// Resize. If the process goes away, the command is terminated.
+// Resize. If the process goes away, the command is terminated. With an
+// Image, it waits DefaultImageWait more, for the node to pull it.
 func StartOn(process gen.Process, node gen.Atom, cmd Cmd) (gen.PID, error) {
-	r, err := call(process, node, requestStart{Cmd: cmd}, DefaultCallTimeout)
+	timeout := DefaultCallTimeout
+	if cmd.Image != "" {
+		timeout += int(DefaultImageWait / time.Second)
+	}
+	r, err := call(process, node, requestStart{Cmd: cmd}, timeout)
 	return r.Session, err
 }
 
@@ -78,7 +87,10 @@ func Resize(process gen.Process, session gen.PID, rows, cols uint16) error {
 
 // Signal sends a signal ("INT", "TERM", "KILL", "HUP", "QUIT", "USR1",
 // "USR2", "STOP", "CONT", "WINCH") to a session's command and the processes
-// it started.
+// it started. The CRI can't signal a command in a container: in a terminal,
+// INT and QUIT are written to it (^C and ^\), and a pod made from an image
+// is stopped for TERM (killed after KillGrace) and killed at once for KILL;
+// other signals are refused, in the node's log.
 func Signal(process gen.Process, session gen.PID, name string) error {
 	return process.Send(session, messageSignal{Name: strings.TrimPrefix(strings.ToUpper(name), "SIG")})
 }

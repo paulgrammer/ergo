@@ -1,6 +1,9 @@
 package exec
 
-import "ergo.services/ergo/gen"
+import (
+	"ergo.services/ergo/gen"
+	"github.com/paulgrammer/ergo/cri"
+)
 
 // Requests to the manager, and its reply.
 type requestRun struct{ Cmd Cmd }
@@ -25,6 +28,7 @@ type messageSignal struct{ Name string }
 
 func networkTypes() []any {
 	return []any{
+		cri.Propagation(""), cri.Mount{},
 		Cmd{}, Result{}, Output{}, Exited{}, SessionInfo{},
 		requestRun{}, requestStart{}, requestList{}, reply{},
 		messageAck{}, messageInput{}, messageCloseInput{}, messageResize{}, messageSignal{},
@@ -41,6 +45,11 @@ type messageRunDone struct {
 }
 
 type messageBegin struct{}
+
+// messageStarted: a session's command in a container started, or didn't.
+type messageStarted struct {
+	err error
+}
 type messageChunk struct {
 	stderr bool
 	data   []byte

@@ -1,26 +1,36 @@
 # Commands and shells on Ergo nodes. host-a and host-b run the exec
 # application; monitor may run their named commands only; ops (you) may run
-# anything, shells included.
+# anything, shells included. host-a runs containerd too, in its container,
+# which is privileged, as a node running containers is: commands run in its
+# pod "box" and in new pods from images.
 #
 #   docker compose up --build -d
 #   docker compose logs -f monitor
 #   docker compose run --rm ops shell -node exec@host-a
 #   docker compose run --rm ops run -node exec@host-b -- uname -a
 #   docker compose run --rm ops cmd -node exec@host-b -t top
+#   docker compose run --rm ops shell -node exec@host-a -container box
+#   docker compose run --rm ops run -node exec@host-a -image docker.io/library/alpine:3.20 -- cat /etc/os-release
 #   docker compose down
 name: exec-ops
 
 x-node: &node
   build:
-    context: ../..
-    dockerfile: examples/ops/Dockerfile
+    context: ../../..
+    dockerfile: exec/examples/ops/Dockerfile
   image: exec-ops
 
 services:
   host-a:
     <<: *node
     hostname: host-a
-    command: ["host"]
+    privileged: true
+    entrypoint: ["/usr/local/bin/entrypoint.sh", "/usr/local/bin/ops"]
+    command: ["host", "-containers"]
+    volumes:
+      # containerd's overlay snapshots need a file system that isn't
+      # overlayfs itself.
+      - containerd:/var/lib/containerd
 
   host-b:
     <<: *node
@@ -39,3 +49,6 @@ services:
     profiles: [cli] # not started by `up`: `docker compose run --rm ops ...`
     stdin_open: true
     tty: true
+
+volumes:
+  containerd:

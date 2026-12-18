@@ -1,0 +1,29 @@
+# Integration test: commands in containers run by containerd for real. The
+# test container runs containerd, runc and the CNI plugins, and the test
+# next to them; it is privileged, as a node running containers is. The
+# whole repository is mounted: exec uses the cri module next to it.
+#
+#   docker compose -f test/docker-compose.yml run --rm test
+name: exec-test
+
+services:
+  test:
+    build:
+      context: ..
+      dockerfile: test/containerd/Dockerfile
+    image: exec-test
+    privileged: true
+    working_dir: /src/exec
+    volumes:
+      - ../..:/src
+      - gomod:/go/pkg/mod
+      - gocache:/root/.cache/go-build
+      # containerd's overlay snapshots need a file system that isn't
+      # overlayfs itself.
+      - containerd:/var/lib/containerd
+    command: ["go", "test", "-tags", "integration", "-run", "Integration", "-v", "-count=1", "-timeout", "8m", "."]
+
+volumes:
+  gomod:
+  gocache:
+  containerd:

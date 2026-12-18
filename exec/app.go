@@ -4,6 +4,7 @@ import (
 	"ergo.services/ergo/act"
 	"ergo.services/ergo/app"
 	"ergo.services/ergo/gen"
+	"github.com/paulgrammer/ergo/cri"
 )
 
 // CreateApp returns an ApplicationBehavior that runs commands and shells on
@@ -36,6 +37,9 @@ func (a *execApp) Load(args ...any) (gen.ApplicationSpec, error) {
 	}
 	if a.options.Radar {
 		spec.Depends.Applications = append(spec.Depends.Applications, "radar")
+	}
+	if a.options.Containers {
+		spec.Depends.Applications = append(spec.Depends.Applications, cri.Name)
 	}
 	return spec, nil
 }

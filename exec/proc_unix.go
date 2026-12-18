@@ -5,6 +5,7 @@ package exec
 import (
 	"bytes"
 	"errors"
+	"io"
 	"os"
 	osexec "os/exec"
 	"syscall"
@@ -13,16 +14,16 @@ import (
 	"github.com/creack/pty"
 )
 
-// proc is a running command. Its process leads a process group (a session,
-// with a terminal), so signals reach what it starts too.
-type proc struct {
+// hostProc is a command running on the node. Its process leads a process
+// group (a session, with a terminal), so signals reach what it starts too.
+type hostProc struct {
 	cmd   *osexec.Cmd
 	tty   *os.File   // the terminal's controlling side, with TTY
 	stdin *os.File   // where input goes: a pipe, or the terminal
 	outs  []*os.File // stdout and stderr, or the terminal
 }
 
-func startProc(p plan) (*proc, error) {
+func startProc(p plan) (*hostProc, error) {
 	cmd := osexec.Command(p.argv[0], p.argv[1:]...)
 	cmd.Dir, cmd.Env = p.dir, p.env
 	if p.tty {
@@ -32,7 +33,7 @@ func startProc(p plan) (*proc, error) {
 		if err != nil {
 			return nil, err
 		}
-		return &proc{cmd: cmd, tty: f, stdin: f, outs: []*os.File{f}}, nil
+		return &hostProc{cmd: cmd, tty: f, stdin: f, outs: []*os.File{f}}, nil
 	}
 
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -71,15 +72,15 @@ func startProc(p plan) (*proc, error) {
 	inR.Close()
 	outW.Close()
 	errW.Close()
-	return &proc{cmd: cmd, stdin: inW, outs: []*os.File{outR, errR}}, nil
+	return &hostProc{cmd: cmd, stdin: inW, outs: []*os.File{outR, errR}}, nil
 }
 
-func (p *proc) pid() int {
+func (p *hostProc) pid() int {
 	return p.cmd.Process.Pid
 }
 
 // signal signals the command's process group.
-func (p *proc) signal(sig syscall.Signal) error {
+func (p *hostProc) signal(sig syscall.Signal) error {
 	err := syscall.Kill(-p.pid(), sig)
 	if errors.Is(err, syscall.ESRCH) {
 		return nil // already gone
@@ -87,7 +88,7 @@ func (p *proc) signal(sig syscall.Signal) error {
 	return err
 }
 
-func (p *proc) signalName(name string) error {
+func (p *hostProc) signalName(name string) error {
 	sig, ok := signals[name]
 	if ok == false {
 		return errors.New("exec: unknown signal " + name)
@@ -95,12 +96,26 @@ func (p *proc) signalName(name string) error {
 	return p.signal(sig)
 }
 
-func (p *proc) write(b []byte) (int, error) { return p.stdin.Write(b) }
+func (p *hostProc) write(b []byte) (int, error) { return p.stdin.Write(b) }
 
-func (p *proc) terminate() { p.signal(syscall.SIGTERM) }
-func (p *proc) kill()      { p.signal(syscall.SIGKILL) }
+func (p *hostProc) outputs() []io.Reader {
+	outs := make([]io.Reader, len(p.outs))
+	for i, f := range p.outs {
+		outs[i] = f
+	}
+	return outs
+}
 
-func (p *proc) resize(rows, cols uint16) error {
+func (p *hostProc) closeOutputs() {
+	for _, f := range p.outs {
+		f.Close()
+	}
+}
+
+func (p *hostProc) terminate() { p.signal(syscall.SIGTERM) }
+func (p *hostProc) kill()      { p.signal(syscall.SIGKILL) }
+
+func (p *hostProc) resize(rows, cols uint16) error {
 	if p.tty == nil {
 		return errors.New("exec: the session has no terminal")
 	}
@@ -109,7 +124,7 @@ func (p *proc) resize(rows, cols uint16) error {
 
 // closeInput ends the command's input: the pipe closes, and a terminal gets
 // an end-of-file character.
-func (p *proc) closeInput() error {
+func (p *hostProc) closeInput() error {
 	if p.tty != nil {
 		_, err := p.tty.Write([]byte{4})
 		return err
@@ -118,7 +133,7 @@ func (p *proc) closeInput() error {
 }
 
 // wait waits for the command to exit; its output may still be coming.
-func (p *proc) wait() (code int, signal string, err error) {
+func (p *hostProc) wait() (code int, signal string, err error) {
 	err = p.cmd.Wait()
 	if p.cmd.ProcessState == nil {
 		return -1, "", err
@@ -128,7 +143,7 @@ func (p *proc) wait() (code int, signal string, err error) {
 }
 
 // close closes the parent's side of the streams.
-func (p *proc) close() {
+func (p *hostProc) close() {
 	for _, f := range p.outs {
 		f.Close()
 	}
@@ -201,21 +216,4 @@ func runCollect(p plan, maxOutput int, grace time.Duration) (Result, error) {
 	r.Stdout, r.Stderr = stdout.buf.Bytes(), stderr.buf.Bytes()
 	r.Truncated = stdout.truncated || stderr.truncated
 	return r, nil
-}
-
-// capped keeps the first max bytes written to it.
-type capped struct {
-	buf       bytes.Buffer
-	max       int
-	truncated bool
-}
-
-func (c *capped) Write(b []byte) (int, error) {
-	room := c.max - c.buf.Len()
-	if len(b) > room {
-		c.truncated = true
-		c.buf.Write(b[:max(room, 0)])
-		return len(b), nil
-	}
-	return c.buf.Write(b)
 }

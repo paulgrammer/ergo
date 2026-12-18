@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"ergo.services/ergo/gen"
+	"github.com/paulgrammer/ergo/cri"
 )
 
 // Options configures the application.
@@ -50,6 +51,16 @@ type Options struct {
 	// SIGKILL. Default: DefaultKillGrace.
 	KillGrace time.Duration
 
+	// Containers lets commands run in containers: in a pod made from an
+	// image (Cmd.Image), or in a running container (Cmd.Container). The cri
+	// application must run on the node too, listed before exec.
+	Containers bool
+	// Images are the images other nodes may name in Cmd.Image: regular
+	// expressions matched against the image reference, like
+	// "^docker.io/library/". Nil: any, for the nodes in Anything. An empty,
+	// non-nil list allows none. Processes on this node may run any image.
+	Images []string
+
 	// Radar reports the commands to the radar application (metrics on its
 	// /metrics), which must run on the node too, listed before exec.
 	Radar bool
@@ -76,6 +87,16 @@ type Command struct {
 	Timeout time.Duration
 	// TTY lets callers run the command in a terminal.
 	TTY bool
+
+	// Image runs the command in a new pod from this image, and Container in
+	// a running container ("pod/container", or "pod" for its only
+	// container), as Cmd's do. They need Options.Containers. Mounts and
+	// Privileged are for Image only. A running container's Dir and Env are
+	// its own.
+	Image      string
+	Container  string
+	Mounts     []cri.Mount
+	Privileged bool
 }
 
 // Access lists node names, as regular expressions ("^ops@").
@@ -136,6 +157,11 @@ func validate(o Options) error {
 	if err := check("Anything", o.Anything); err != nil {
 		return err
 	}
+	for _, p := range o.Images {
+		if _, err := regexp.Compile(p); err != nil {
+			return fmt.Errorf("exec: Images: %w", err)
+		}
+	}
 	for name, c := range o.Commands {
 		if name == "" {
 			return errors.New("exec: a command has no name")
@@ -151,9 +177,80 @@ func validate(o Options) error {
 		if err := check(fmt.Sprintf("command %q", name), c.Access); err != nil {
 			return err
 		}
+		t := target{image: c.Image, container: c.Container, mounts: c.Mounts, privileged: c.Privileged}
+		if err := t.check(o, c.Dir, c.Env); err != nil {
+			return fmt.Errorf("exec: command %q: %s", name, strings.TrimPrefix(err.Error(), "exec: "))
+		}
 	}
 	return nil
 }
+
+// target is where a command runs: on the node, in a pod made from an image,
+// or in a running container.
+type target struct {
+	image      string
+	container  string // "pod/container" or "pod", as given
+	mounts     []cri.Mount
+	privileged bool
+}
+
+func (t target) host() bool { return t.image == "" && t.container == "" }
+
+// where is the target, for logs.
+func (t target) where() string {
+	switch {
+	case t.image != "":
+		return "image " + t.image
+	case t.container != "":
+		return "container " + t.container
+	}
+	return "the node"
+}
+
+// pod and ctr are the running container's pod and container names.
+func (t target) pod() string {
+	pod, _, _ := strings.Cut(t.container, "/")
+	return pod
+}
+
+func (t target) ctr() string {
+	_, ctr, _ := strings.Cut(t.container, "/")
+	return ctr
+}
+
+func (t target) check(o Options, dir string, env []string) error {
+	switch {
+	case t.image != "" && t.container != "":
+		return errors.New("exec: give at most one of Image and Container")
+	case (len(t.mounts) > 0 || t.privileged) && t.image == "":
+		return errors.New("exec: Mounts and Privileged are for Image")
+	case t.host():
+		return nil
+	case o.Containers == false:
+		return errors.New("exec: commands don't run in containers here (Options.Containers)")
+	case t.container != "" && (t.pod() == "" || strings.Count(t.container, "/") > 1):
+		return fmt.Errorf("exec: Container %q: want \"pod/container\" or \"pod\"", t.container)
+	case t.container != "" && (dir != "" || len(env) > 0):
+		return errors.New("exec: a running container's Dir and Env are its own")
+	}
+	return nil
+}
+
+func allowedImage(patterns []string, image string) bool {
+	if patterns == nil {
+		return true
+	}
+	for _, p := range patterns {
+		if ok, _ := regexp.MatchString(p, image); ok {
+			return true
+		}
+	}
+	return false
+}
+
+// containerShell is the shell of Script and Shell in a container: the
+// node's own may not be in the image.
+const containerShell = "/bin/sh"
 
 // BaseEnv lists the variables commands get from the node's environment,
 // unless Options.InheritEnv gives them all.
@@ -183,6 +280,7 @@ type plan struct {
 	tag     string
 	rows    uint16
 	cols    uint16
+	target
 }
 
 // errDenied and errUnknown are told apart in the reply.
@@ -217,11 +315,16 @@ func (o Options) resolve(c Cmd, node gen.Atom, local bool) (plan, error) {
 		return plan{}, errors.New("exec: give exactly one of Name, Argv, Script and Shell")
 	}
 	p := plan{metric: metricCommand(c), dir: c.Dir, timeout: c.Timeout, tty: c.TTY, lines: c.Lines, tag: c.Tag, rows: c.Rows, cols: c.Cols, stdin: c.Stdin}
-	env := baseEnv()
-	if o.InheritEnv {
-		env = os.Environ()
+	// Commands on the node get its environment; those in a container get
+	// the image's.
+	var env []string
+	nodeEnv := func() []string {
+		env := baseEnv()
+		if o.InheritEnv {
+			env = os.Environ()
+		}
+		return append(env, o.Env...)
 	}
-	env = append(env, o.Env...)
 
 	if c.Name != "" {
 		cmd, ok := o.Commands[c.Name]
@@ -233,6 +336,9 @@ func (o Options) resolve(c Cmd, node gen.Atom, local bool) (plan, error) {
 		}
 		if c.Dir != "" || len(c.Env) > 0 {
 			return plan{}, fmt.Errorf("exec: %q: a named command's Dir and Env are its own", c.Name)
+		}
+		if c.Image != "" || c.Container != "" || len(c.Mounts) > 0 || c.Privileged {
+			return plan{}, fmt.Errorf("exec: %q: a named command's Image and Container are its own", c.Name)
 		}
 		if c.TTY && cmd.TTY == false {
 			return plan{}, fmt.Errorf("exec: %q doesn't run in a terminal", c.Name)
@@ -251,9 +357,13 @@ func (o Options) resolve(c Cmd, node gen.Atom, local bool) (plan, error) {
 				}
 			}
 		}
+		p.target = target{image: cmd.Image, container: cmd.Container, mounts: cmd.Mounts, privileged: cmd.Privileged}
 		p.label = strings.Join(append([]string{c.Name}, c.Args...), " ")
 		p.argv = append(slices.Clone(cmd.Argv), c.Args...)
 		p.dir = cmd.Dir
+		if p.host() {
+			env = nodeEnv()
+		}
 		p.env = append(env, cmd.Env...)
 		if cmd.Timeout > 0 && (p.timeout <= 0 || p.timeout > cmd.Timeout) {
 			p.timeout = cmd.Timeout
@@ -265,17 +375,34 @@ func (o Options) resolve(c Cmd, node gen.Atom, local bool) (plan, error) {
 		if len(c.Args) > 0 {
 			return plan{}, errors.New("exec: Args are for named commands")
 		}
+		p.target = target{image: c.Image, container: c.Container, mounts: c.Mounts, privileged: c.Privileged}
+		if p.image != "" && local == false && allowedImage(o.Images, p.image) == false {
+			return plan{}, refuse(errDenied, "exec: %s may not run image %s here", node, p.image)
+		}
+		if err := p.check(o, c.Dir, c.Env); err != nil {
+			return plan{}, err
+		}
+		shell := o.Shell
+		if p.host() == false {
+			shell = []string{containerShell}
+		}
 		switch {
 		case len(c.Argv) > 0:
 			p.argv = slices.Clone(c.Argv)
 		case c.Script != "":
-			p.argv = append(slices.Clone(o.Shell), "-c", c.Script)
+			p.argv = append(slices.Clone(shell), "-c", c.Script)
 		default:
-			p.argv = slices.Clone(o.Shell)
+			p.argv = slices.Clone(shell)
+			if p.host() == false {
+				p.tty = true // a shell in a container always has a terminal
+			}
 		}
 		p.label = strings.Join(p.argv, " ")
 		if c.Shell {
 			p.label = "shell (" + p.label + ")"
+		}
+		if p.host() {
+			env = nodeEnv()
 		}
 		p.env = append(env, c.Env...)
 	}
@@ -284,7 +411,10 @@ func (o Options) resolve(c Cmd, node gen.Atom, local bool) (plan, error) {
 		if term == "" {
 			term = "xterm-256color"
 		}
-		p.env = append(p.env, "TERM="+term)
+		// A running container's environment is its own.
+		if p.container == "" {
+			p.env = append(p.env, "TERM="+term)
+		}
 		if p.rows == 0 || p.cols == 0 {
 			p.rows, p.cols = 24, 80
 		}

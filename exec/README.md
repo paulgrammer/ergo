@@ -1,6 +1,6 @@
 # exec Application
 
-Runs commands and shells on Ergo nodes for processes on other nodes. A node defines **named commands** (`"disk": df -h <path>`) that the nodes in each command's `Access` may run. A stricter list, `Anything`, says which nodes may run any command line or open a shell. Output streams back as Ergo messages, with flow control. Input, signals and terminal resizes go the other way, and an interactive shell gets a real terminal (PTY).
+Runs commands and shells on Ergo nodes for processes on other nodes. A node defines **named commands** (`"disk": df -h <path>`) that the nodes in each command's `Access` may run. A stricter list, `Anything`, says which nodes may run any command line or open a shell. Output streams back as Ergo messages, with flow control. Input, signals and terminal resizes go the other way, and an interactive shell gets a real terminal (PTY). With the [cri](../cri) application on the node, commands can also run in containers: in a new pod from an image, or in a running container (see Containers).
 
 The access lists work like rclone's: regular expressions on node names, decided by the node that runs the commands.
 
@@ -9,6 +9,8 @@ The access lists work like rclone's: regular expressions on node names, decided 
 ```bash
 go get github.com/paulgrammer/ergo/exec
 ```
+
+exec requires the [cri](../cri) module. Until `cri/v0.1.0` is tagged, this module requires `github.com/paulgrammer/ergo/cri v0.0.0` with `replace github.com/paulgrammer/ergo/cri => ../cri`, which only works inside this repository: **tag cri before releasing exec**, then drop the replace.
 
 ## Starting
 
@@ -79,6 +81,8 @@ A `Cmd` names exactly one of these:
 | `Script` | a line run with the node's shell (`-c`) | `Options.Anything` |
 | `Shell` | the node's shell itself, usually with `TTY` | `Options.Anything` |
 
+A `Cmd` may also say where it runs, with `Image` or `Container` (see Containers). Neither means the node itself.
+
 Errors to check with `errors.Is`: `exec.ErrAccessDenied`, `exec.ErrUnknownCommand` and `exec.ErrNotRunning`.
 
 ## Sessions: streaming, input and shells
@@ -113,7 +117,46 @@ exec.CloseStdin(a, session)                 // end of input (Ctrl-D in a termina
 - **Tags.** `Cmd.Tag` comes back in every `Output` and `Exited` of the session, and in `SessionInfo`. A process with several sessions can tell them apart without keeping a PID map.
 - **Leftovers.** If the command exits but something it started still holds its output open, the session waits 2 seconds for more output, then closes the streams and ends.
 
-`ListOn` shows the sessions on a node: all of them to a node in `Anything` or on the node itself, and only their own to the others. Each `SessionInfo` has the caller, the command, the OS process ID and the start time.
+`ListOn` shows the sessions on a node: all of them to a node in `Anything` or on the node itself, and only their own to the others. Each `SessionInfo` has the caller, the command, where it runs (`Image`, `Container`), the OS process ID (0 in a container) and the start time.
+
+## Containers
+
+With `Options.Containers`, commands run in containers too, through the [cri](../cri) application, which must run on the node, listed before exec. exec then depends on it; without `Containers` it doesn't, and nodes with no container runtime don't need cri.
+
+```go
+Applications: []gen.ApplicationBehavior{
+    cri.CreateApp(cri.Options{Pods: []cri.Pod{{Name: "db", Containers: []cri.Container{{Name: "postgres", Image: "postgres:17"}}}}}),
+    exec.CreateApp(exec.Options{
+        Containers: true,
+        Images:     []string{"^docker.io/library/"}, // the images other nodes may name
+        Anything:   &exec.Access{Run: []string{"^ops@"}},
+        Commands: map[string]exec.Command{
+            "psql": {Container: "db/postgres", Argv: []string{"psql", "-U", "app"}, TTY: true,
+                Access: &exec.Access{Run: []string{"^dba@"}}},
+            "dig":  {Image: "docker.io/library/busybox:1.36", Argv: []string{"nslookup"}, Args: `[a-z0-9.-]+`, MaxArgs: 1},
+        },
+    }),
+},
+```
+
+```go
+// A command in a new pod from an image, removed afterwards, as `docker run --rm` does.
+r, err := exec.RunOn(process, "exec@host-a", exec.Cmd{Image: "docker.io/library/alpine:3.20", Argv: []string{"cat", "/etc/os-release"}})
+
+// A shell in a running container, as `docker exec -it` does: "pod/container", or "pod" for its only container.
+session, err := exec.StartOn(process, "exec@host-a", exec.Cmd{Shell: true, Container: "db", Rows: 40, Cols: 120})
+```
+
+- **`Image`** makes a pod of its own for the command, with a unique name, from the image (pulled first if the runtime doesn't have it), and removes it with its logs once the session or the run ends. `Argv` replaces the image's entrypoint; `Script` and `Shell` run `/bin/sh`. `Env` and `Dir` set the container's environment and working directory, and `Mounts` (host paths) and `Privileged` apply to it. The command's time limit starts once the pod runs; `RunOn` and `StartOn` wait `DefaultImageWait` (10 minutes) more for the pull.
+- **`Container`** runs the command in a running container that cri manages. Its environment and working directory are its own: `Env` and `Dir` are refused.
+- **Shells.** `Shell` in a container runs `/bin/sh`, always in a terminal; for another shell, give `Argv` and `TTY`.
+- **Who may.** `Image` and `Container` with your own command need `Anything`, as `Argv` does. `Options.Images` (regexps on image references) limits the images other nodes may name; nil means any. A named command's `Image` and `Container` are its own, and its `Access` says who may run it. Processes on the node itself may run anything.
+- **Signals.** The CRI has no call to signal a command run in a container. In a terminal, `Signal` writes `INT` and `QUIT` as `^C` and `^\`, which the terminal turns into the signals, as you typing them would. A pod from an image is stopped for `TERM` (SIGTERM, then SIGKILL after `KillGrace`) and killed at once for `KILL`. Other signals, and any signal to a command in a running container without a terminal, are refused, with a warning in the node's log.
+- **Time limits and callers that go away** close the stream of a command in a running container: it may go on running in the container, as with `kubectl exec`, though a shell in a terminal gets hung up. A pod from an image is stopped (SIGKILL after `KillGrace`) and removed.
+- **Output.** Flow control, `Lines` and `Tag` work as on the node. A pod from an image without a terminal is followed through its log file, from its start, with stdout and stderr apart. With a terminal, the session attaches to the container once it runs: what it writes before that, such as a shell's first prompt, may be missed.
+- **Input.** A pod from an image without a terminal takes its input through an attach to its container, made with `StdinOnce`: `CloseStdin`, or the end of a `Run`'s `Stdin`, closes the container's input, and the command reads end of file. In a terminal, `CloseStdin` sends Ctrl-D.
+
+The node running the commands needs what cri needs: the runtime's socket, and its log directory at the same path (see cri's README).
 
 ## Who may run what
 
@@ -148,14 +191,15 @@ Applications: []gen.ApplicationBehavior{
 | Process | Kind | What it does |
 |---|---|---|
 | `exec_sup` | supervisor, one-for-one | Restarts the manager |
-| `exec_manager` | actor | Checks requests against the options, runs `Run` commands beside itself, and spawns a session for each `Start` |
+| `exec_manager` | actor | Checks requests against the options, runs `Run` commands beside itself, and spawns a session for each `Start`, and for each `Run` in a container |
 | (unnamed) | actor, linked to the manager | A session: one started command, with its output, input and terminal |
+| (unnamed) | actor | Stops or removes a session's pod for it, then ends |
 
 ## Options
 
 | Option | Default | Meaning |
 |---|---|---|
-| `Commands` | | Named commands: `Argv`, `Args` (pattern), `MaxArgs`, `Dir`, `Env`, `Access`, `Timeout`, `TTY` |
+| `Commands` | | Named commands: `Argv`, `Args` (pattern), `MaxArgs`, `Dir`, `Env`, `Access`, `Timeout`, `TTY`, and `Image` or `Container` (with `Mounts`, `Privileged`) |
 | `Anything` | nil (nobody) | The nodes that may run any command line, script or shell |
 | `Shell` | `$SHELL`, else `/bin/sh` | The interactive shell, which also runs `Script` with `-c` |
 | `Env` | | Added to every command's environment |
@@ -165,6 +209,8 @@ Applications: []gen.ApplicationBehavior{
 | `MaxOutput` | 1 MiB | What `Run` keeps of each stream; the rest is dropped and `Truncated` set |
 | `RunTimeout` | 1m | A `Run`'s time limit when neither the command nor the `Cmd` gives one. Sessions have no default limit |
 | `KillGrace` | 5s | Time between SIGTERM and SIGKILL |
+| `Containers` | false | Run commands in containers too (`Cmd.Image`, `Cmd.Container`), through the cri application |
+| `Images` | nil (any) | The images other nodes may name in `Cmd.Image` (regexps). Empty: none |
 | `Radar` | false | Report metrics to the radar application |
 
 Commands run on Unix nodes (Linux, macOS, BSD). On other systems the application starts, but refuses to run commands.
@@ -172,14 +218,17 @@ Commands run on Unix nodes (Linux, macOS, BSD). On other systems the application
 ## Tests
 
 ```bash
-go test ./...   # real processes (sh, cat, sleep) and terminals, over real Ergo connections
+go test ./...                                             # real processes (sh, cat, sleep) and terminals, over real Ergo connections; a fake CRI runtime for containers
+docker compose -f test/docker-compose.yml run --rm test  # containerd for real, in a privileged container
 ```
+
+The fake runtime is cri's: it serves the CRI over gRPC and streams through the CRI streaming server. The integration test runs busybox commands in pods from the image, with output, exit codes, input (ended by `CloseStdin` too), a timeout and an immediate `KILL`, and opens shells in a running pod and in a pod from the image, with terminal sizes and `^C`.
 
 ## Examples
 
 They live in [`examples/`](examples), one Go module that uses this one.
 
-- [`examples/ops`](examples/ops): two hosts, a monitor and a command-line tool, in Docker Compose. Both hosts define `uptime` and `disk` for every node and `top` for `ops@`, and let `ops@` run anything. The `monitor` runs `uptime` on both hosts every 10 seconds. Its one attempt at a shell line is refused. `ops` is the CLI: it attaches your terminal to a shell on a host, with Ctrl-C and window resizes passed through, runs command lines and named commands, and lists sessions.
+- [`examples/ops`](examples/ops): two hosts, a monitor and a command-line tool, in Docker Compose. Both hosts define `uptime` and `disk` for every node and `top` for `ops@`, and let `ops@` run anything. host-a runs containerd too, with a pod `box`, and a named command `date` in a pod from busybox. The `monitor` runs `uptime` on both hosts every 10 seconds. Its one attempt at a shell line is refused. `ops` is the CLI: it attaches your terminal to a shell on a host or in a container, with Ctrl-C and window resizes passed through, runs command lines (also in containers and images) and named commands, and lists sessions.
 
   ```bash
   cd examples/ops && docker compose up --build -d
@@ -188,6 +237,8 @@ They live in [`examples/`](examples), one Go module that uses this one.
   docker compose run --rm ops run -node exec@host-b -- uname -a
   docker compose run --rm ops cmd -node exec@host-b disk /
   docker compose run --rm ops cmd -node exec@host-a -t top    # a named command in a terminal
+  docker compose run --rm ops shell -node exec@host-a -container box                                    # a shell in a running container
+  docker compose run --rm ops run -node exec@host-a -image docker.io/library/alpine:3.20 -- cat /etc/os-release  # in a new pod
   docker compose down
   ```
 

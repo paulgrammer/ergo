@@ -1,14 +1,26 @@
-# Build context: the exec module (two levels up).
+# Build context: the repository (four levels up): exec uses the cri module
+# next to it.
 FROM golang:1.26 AS build
 WORKDIR /src
-COPY go.mod go.sum ./
-COPY examples/go.mod examples/go.sum examples/
-RUN cd examples && go mod download
-COPY . .
-RUN cd examples && CGO_ENABLED=0 go build -o /out/ops ./ops
+COPY cri/go.mod cri/go.sum cri/
+COPY exec/go.mod exec/go.sum exec/
+COPY exec/examples/go.mod exec/examples/go.sum exec/examples/
+RUN cd exec/examples && go mod download
+COPY cri cri
+COPY exec exec
+RUN cd exec/examples && CGO_ENABLED=0 go build -o /out/ops ./ops
 
-FROM debian:bookworm-slim
-# uptime and top for the named commands.
-RUN apt-get update && apt-get install -y --no-install-recommends procps && rm -rf /var/lib/apt/lists/*
+# uptime and top for the named commands. containerd, runc and the CNI
+# plugins for a host with -containers, which starts with the entrypoint
+# that starts containerd first.
+FROM debian:trixie-slim
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        procps containerd runc containernetworking-plugins iptables ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /opt/cni /etc/cni/net.d /etc/containerd \
+    && ln -s /usr/lib/cni /opt/cni/bin \
+    && containerd config default > /etc/containerd/config.toml
+COPY exec/test/containerd/10-ergo.conflist /etc/cni/net.d/
+COPY exec/test/containerd/entrypoint.sh /usr/local/bin/
 COPY --from=build /out/ops /usr/local/bin/ops
 ENTRYPOINT ["/usr/local/bin/ops"]

@@ -21,6 +21,9 @@ const (
 	// DefaultCallTimeout limits a request to the manager, in seconds. Run
 	// adds its own time limit to it.
 	DefaultCallTimeout = 30
+	// DefaultImageWait is how much longer RunOn and StartOn wait for a
+	// Cmd with an Image: the node may pull it first.
+	DefaultImageWait = 10 * time.Minute
 
 	// chunkSize is the most one Output carries.
 	chunkSize = 32 << 10
