@@ -1,0 +1,23 @@
+# One node keeping an nginx pod running. containerd runs in the node's
+# container, which is privileged, as a node running containers is. The
+# pod's port 80 is mapped to port 8080 of the node's container, and that
+# one to port 8080 here (PORT=... to change it).
+name: cri-web
+
+services:
+  web:
+    build:
+      context: ../..
+      dockerfile: examples/web/Dockerfile
+    image: cri-web
+    hostname: web
+    privileged: true
+    ports:
+      - "${PORT:-8080}:8080"
+    volumes:
+      # containerd's overlay snapshots need a file system that isn't
+      # overlayfs itself.
+      - containerd:/var/lib/containerd
+
+volumes:
+  containerd:
