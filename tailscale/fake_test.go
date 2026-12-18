@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/netip"
 	"sync"
 	"testing"
 	"time"
@@ -27,6 +28,10 @@ type fakePlane struct {
 	running    bool
 	selfInfo   Info
 	peerList   []Peer
+	// options are what the plane was made with; advertised the routes
+	// advertise was given, in order.
+	options    Options
+	advertised [][]netip.Prefix
 
 	state     func(bool, string)
 	netmap    func()
@@ -47,7 +52,29 @@ func newFakePlane() *fakePlane {
 }
 
 func (f *fakePlane) install(o *Options) {
-	o.newPlane = func(Options) plane { return f }
+	o.newPlane = func(o Options) plane {
+		f.mu.Lock()
+		f.options = o
+		f.mu.Unlock()
+		return f
+	}
+}
+
+// advertise records the routes, and approves them at once, as Headscale's
+// autoApprovers do: the node serves them, and the netmap changes.
+func (f *fakePlane) advertise(ctx context.Context, routes []netip.Prefix) error {
+	f.mu.Lock()
+	f.advertised = append(f.advertised, routes)
+	f.selfInfo.Routes = nil
+	for _, r := range routes {
+		f.selfInfo.Routes = append(f.selfInfo.Routes, r.String())
+	}
+	netmap := f.netmap
+	f.mu.Unlock()
+	if netmap != nil {
+		netmap()
+	}
+	return nil
 }
 
 func (f *fakePlane) start(ctx context.Context) error {

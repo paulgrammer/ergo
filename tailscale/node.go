@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -178,6 +179,7 @@ func (n *nodeActor) HandleMessage(from gen.PID, message any) error {
 	case messageNetmap:
 		if m.gen == n.gen {
 			n.Send(nameRouter, messagePeersChanged{})
+			n.refresh()
 		}
 
 	case messagePlaneExit:
@@ -202,7 +204,7 @@ func (n *nodeActor) HandleMessage(from gen.PID, message any) error {
 }
 
 func (n *nodeActor) HandleCall(from gen.PID, ref gen.Ref, request any) (any, error) {
-	switch request.(type) {
+	switch r := request.(type) {
 	case requestInspect:
 		return n.HandleInspect(from), nil
 	case requestInfo:
@@ -212,6 +214,20 @@ func (n *nodeActor) HandleCall(from gen.PID, ref gen.Ref, request any) (any, err
 			return replyPlane{}, nil
 		}
 		return replyPlane{plane: n.plane}, nil
+	case requestAdvertise:
+		if len(r.routes) == 0 && n.options.Tun == false {
+			return true, nil
+		}
+		if err := validateRoutes(n.options, r.routes); err != nil {
+			return err, nil
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), selfTimeout)
+		defer cancel()
+		if err := n.plane.advertise(ctx, r.routes); err != nil {
+			return fmt.Errorf("tailscale: advertise routes: %w", err), nil
+		}
+		n.Log().Info("tailscale: advertising %v", r.routes)
+		return true, nil
 	}
 	return gen.ErrUnsupported, nil
 }
@@ -330,6 +346,27 @@ func (n *nodeActor) up() {
 	n.Log().Info("tailscale is up: hostname=%s addrs=%s", info.Hostname, strings.Join(info.Addrs, ","))
 	n.publish(MessageUp{Info: info})
 	n.Send(nameRouter, messagePlaneUp{info: info})
+}
+
+// refresh reads this node's status again after a netmap change, and
+// publishes MessageUp when the routes it serves changed: the control server
+// approved or withdrew one.
+func (n *nodeActor) refresh() {
+	if n.state != StateUp {
+		return
+	}
+	ctx, cancel := context.WithTimeout(n.ctx, selfTimeout)
+	info, err := n.plane.self(ctx)
+	cancel()
+	if err != nil {
+		return
+	}
+	changed := slices.Equal(info.Routes, n.info.Routes) == false
+	n.info = info
+	if changed {
+		n.Log().Info("tailscale: serving routes %v", info.Routes)
+		n.publish(MessageUp{Info: n.currentInfo()})
+	}
 }
 
 func (n *nodeActor) down(reason string) {

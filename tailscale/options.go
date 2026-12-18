@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -49,8 +50,23 @@ type Options struct {
 
 	// ListenPort is the UDP port for WireGuard. Default: chosen automatically.
 	ListenPort uint16
-	// AcceptRoutes uses the subnet routes other nodes advertise.
+	// AcceptRoutes uses the subnet routes other nodes advertise. With Tun,
+	// the routes the control server approved for the peers are also routed
+	// to the tun device in the host's route table, so every program on the
+	// host (and anything it forwards for) reaches those subnets.
 	AcceptRoutes bool
+	// AdvertiseRoutes makes this node a subnet router for these networks:
+	// peers with AcceptRoutes send traffic for them here, and the host
+	// forwards it (IPv4 forwarding must be on). The control server must
+	// approve the routes (Headscale: autoApprovers). Change them while the
+	// node runs with the AdvertiseRoutes helper. Needs Tun: userspace mode
+	// can't forward to a subnet.
+	AdvertiseRoutes []netip.Prefix
+	// NoSNAT keeps the source address of traffic forwarded to the advertised
+	// routes, instead of rewriting it to this node's address (Tailscale's
+	// --snat-subnet-routes=false), so the subnet's hosts see who connected.
+	// They need a route back, as the cni application's pods have.
+	NoSNAT bool
 
 	// Tun runs Tailscale on a tun device (Linux): the node's tailnet addresses
 	// are on a real interface, so every program on the host, Ergo included,
@@ -181,9 +197,16 @@ func (o Options) forNode(node gen.Atom) Options {
 	return o
 }
 
+// tunSupported is whether the platform has the tun device Tun needs; tests
+// on other platforms turn it on to check Tun options with the fake plane.
+var tunSupported = runtime.GOOS == "linux"
+
 func validate(o Options) error {
-	if o.Tun && runtime.GOOS != "linux" {
+	if o.Tun && tunSupported == false {
 		return fmt.Errorf("tailscale: Tun is supported on Linux only, not %s", runtime.GOOS)
+	}
+	if err := validateRoutes(o, o.AdvertiseRoutes); err != nil {
+		return err
 	}
 	if o.MTU < 576 || o.MTU > 65535 {
 		return fmt.Errorf("tailscale: MTU %d is out of range", o.MTU)
@@ -206,6 +229,19 @@ func validate(o Options) error {
 	}
 	if o.StartTimeout < 0 || o.RetryInterval < 0 || o.DiscoveryInterval < 0 || o.RadarInterval < 0 {
 		return errors.New("tailscale: negative interval")
+	}
+	return nil
+}
+
+// validateRoutes checks routes to advertise: valid networks, and Tun.
+func validateRoutes(o Options, routes []netip.Prefix) error {
+	if len(routes) > 0 && o.Tun == false {
+		return errors.New("tailscale: AdvertiseRoutes needs Tun: userspace mode can't forward to a subnet")
+	}
+	for _, r := range routes {
+		if r.IsValid() == false {
+			return errors.New("tailscale: AdvertiseRoutes holds an invalid network")
+		}
 	}
 	return nil
 }

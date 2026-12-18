@@ -44,6 +44,9 @@ type Info struct {
 	Addrs []string
 	// Tags are its ACL tags.
 	Tags []string
+	// Routes are the subnet routes this node serves: the ones it advertises
+	// that the control server approved, e.g. "10.244.1.0/24".
+	Routes []string
 	// State is whether Tailscale is up.
 	State State
 	// Since is when State last changed.

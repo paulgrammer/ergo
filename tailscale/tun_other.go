@@ -18,3 +18,7 @@ func createTun(name string, mtu int) (tun.Device, error) {
 func configureTun(name string, addrs []netip.Addr) error {
 	return errTunUnsupported
 }
+
+func syncTunRoutes(name string, installed, want []netip.Prefix) ([]netip.Prefix, error) {
+	return nil, errTunUnsupported
+}

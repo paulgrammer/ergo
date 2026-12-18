@@ -31,6 +31,9 @@ type plane interface {
 	// stop takes it down. It waits for a start in progress (whose context the
 	// caller cancels first) to return.
 	stop()
+	// advertise replaces the subnet routes advertised; they are kept for the
+	// next start too.
+	advertise(ctx context.Context, routes []netip.Prefix) error
 	// watch reports backend state changes and netmap changes until ctx is
 	// done (it returns nil then) or the data plane goes away.
 	watch(ctx context.Context, state func(running bool, name string), netmap func()) error
@@ -50,13 +53,17 @@ type engine struct {
 	// be closed while it is starting.
 	startMu sync.Mutex
 
-	mu  sync.Mutex
-	srv *tsnet.Server
-	dev tun.Device
+	mu     sync.Mutex
+	srv    *tsnet.Server
+	dev    tun.Device
+	routes []netip.Prefix // advertised
+	// peerRoutes are the peers' subnet routes installed on the tun device
+	// (Tun and AcceptRoutes).
+	peerRoutes []netip.Prefix
 }
 
 func newEngine(options Options) plane {
-	return &engine{options: options}
+	return &engine{options: options, routes: slices.Clone(options.AdvertiseRoutes)}
 }
 
 func (e *engine) start(ctx context.Context) error {
@@ -100,14 +107,16 @@ func (e *engine) start(ctx context.Context) error {
 	if err != nil {
 		return fail(err)
 	}
-	if o.AcceptRoutes {
+	e.mu.Lock()
+	routes := slices.Clone(e.routes)
+	e.mu.Unlock()
+	if prefs := startPrefs(o, routes); prefs != nil {
 		lc, err := srv.LocalClient()
 		if err != nil {
 			return fail(err)
 		}
-		prefs := &ipn.MaskedPrefs{Prefs: ipn.Prefs{RouteAll: true}, RouteAllSet: true}
 		if _, err := lc.EditPrefs(ctx, prefs); err != nil {
-			return fail(fmt.Errorf("tailscale: accept routes: %w", err))
+			return fail(fmt.Errorf("tailscale: set preferences: %w", err))
 		}
 	}
 	if dev != nil {
@@ -127,12 +136,92 @@ func (e *engine) start(ctx context.Context) error {
 	return nil
 }
 
+// startPrefs are the preferences a start sets, or nil for none.
+func startPrefs(o Options, routes []netip.Prefix) *ipn.MaskedPrefs {
+	prefs := &ipn.MaskedPrefs{}
+	if o.AcceptRoutes {
+		prefs.RouteAll, prefs.RouteAllSet = true, true
+	}
+	if len(routes) > 0 {
+		prefs.AdvertiseRoutes, prefs.AdvertiseRoutesSet = routes, true
+	}
+	if o.NoSNAT {
+		prefs.NoSNAT, prefs.NoSNATSet = true, true
+	}
+	if prefs.RouteAllSet || prefs.AdvertiseRoutesSet || prefs.NoSNATSet {
+		return prefs
+	}
+	return nil
+}
+
+func (e *engine) advertise(ctx context.Context, routes []netip.Prefix) error {
+	e.mu.Lock()
+	e.routes = slices.Clone(routes)
+	srv := e.srv
+	e.mu.Unlock()
+	if srv == nil {
+		return nil // the next start advertises them
+	}
+	lc, err := srv.LocalClient()
+	if err != nil {
+		return err
+	}
+	prefs := &ipn.MaskedPrefs{Prefs: ipn.Prefs{AdvertiseRoutes: slices.Clone(routes)}, AdvertiseRoutesSet: true}
+	_, err = lc.EditPrefs(ctx, prefs)
+	return err
+}
+
+// syncPeerRoutes routes the subnets the control server approved for the
+// peers to the tun device, with Tun and AcceptRoutes: tsnet doesn't run
+// tailscaled's router, which would.
+func (e *engine) syncPeerRoutes(ctx context.Context) {
+	if e.options.Tun == false || e.options.AcceptRoutes == false {
+		return
+	}
+	srv, err := e.server()
+	if err != nil {
+		return
+	}
+	lc, err := srv.LocalClient()
+	if err != nil {
+		return
+	}
+	st, err := lc.Status(ctx)
+	if err != nil {
+		e.options.Logger.Warn("tailscale: read peers' routes: " + err.Error())
+		return
+	}
+	var want []netip.Prefix
+	for _, ps := range st.Peer {
+		if ps.PrimaryRoutes == nil {
+			continue
+		}
+		for _, r := range ps.PrimaryRoutes.All() {
+			if r.Bits() == 0 || slices.Contains(want, r) {
+				continue // exit nodes are not followed
+			}
+			want = append(want, r)
+		}
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.srv != srv {
+		return
+	}
+	installed, err := syncTunRoutes(e.options.TunName, e.peerRoutes, want)
+	e.peerRoutes = installed
+	if err != nil {
+		e.options.Logger.Warn("tailscale: route peers' subnets: " + err.Error())
+	}
+}
+
 func (e *engine) stop() {
 	e.startMu.Lock()
 	defer e.startMu.Unlock()
 	e.mu.Lock()
 	srv, dev := e.srv, e.dev
 	e.srv, e.dev = nil, nil
+	e.peerRoutes = nil
 	e.mu.Unlock()
 	if srv != nil {
 		srv.Close()
@@ -188,6 +277,9 @@ func (e *engine) watch(ctx context.Context, state func(bool, string), netmap fun
 		if n.State != nil {
 			state(*n.State == ipn.Running, n.State.String())
 		}
+		if len(n.PeersChanged) > 0 || len(n.PeersRemoved) > 0 || n.SelfChange != nil || n.State != nil {
+			e.syncPeerRoutes(ctx)
+		}
 		if len(n.PeersChanged) > 0 || len(n.PeersRemoved) > 0 || n.SelfChange != nil {
 			netmap()
 		}
@@ -212,6 +304,12 @@ func (e *engine) self(ctx context.Context) (Info, error) {
 		info.Hostname = st.Self.HostName
 		info.DNSName = st.Self.DNSName
 		info.Tags = tags(st.Self)
+		if st.Self.PrimaryRoutes != nil {
+			for _, r := range st.Self.PrimaryRoutes.All() {
+				info.Routes = append(info.Routes, r.String())
+			}
+			slices.Sort(info.Routes)
+		}
 	}
 	return info, nil
 }

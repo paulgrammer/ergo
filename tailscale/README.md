@@ -83,6 +83,38 @@ tailscale.Options{
 
 In userspace mode `Host` can also be a MagicDNS name. With `Tun`, use an address: the host's own resolver doesn't know MagicDNS.
 
+### Subnet routes
+
+A node can route a subnet behind it, as `tailscale up --advertise-routes` does. The [cni application](../cni) uses this for each node's pod subnet:
+
+```go
+tailscale.Options{
+    Tun:             true,
+    AcceptRoutes:    true, // reach the subnets the other nodes serve
+    AdvertiseRoutes: []netip.Prefix{netip.MustParsePrefix("10.244.1.0/24")},
+    NoSNAT:          true, // the subnet sees the real source addresses
+}
+
+// Or while the node runs:
+err := tailscale.AdvertiseRoutes(process, []netip.Prefix{netip.MustParsePrefix("10.244.1.0/24")})
+```
+
+- It needs `Tun`: userspace mode can't forward to a subnet. IPv4 forwarding must be on (`net.ipv4.ip_forward=1`, a sysctl on a container).
+- The control server must approve the routes. With Headscale, let it do so for the nodes with a tag:
+
+  ```json
+  // Headscale's policy file
+  {
+    "tagOwners": {"tag:ergo": []},
+    "autoApprovers": {"routes": {"10.244.0.0/16": ["tag:ergo"]}},
+    "acls": [{"action": "accept", "src": ["*"], "dst": ["*:*"]}]
+  }
+  ```
+
+  and give the nodes `AdvertiseTags: []string{"tag:ergo"}` with a pre-auth key that may use the tag. `Info.Routes` lists the routes approved for this node; `MessageUp` is published again when they change.
+- tsnet doesn't run tailscaled's router, so with `Tun` and `AcceptRoutes` the application routes the peers' approved subnets to the tun device itself, and removes the routes when they go.
+- tsnet doesn't add tailscaled's SNAT rule either, so forwarded traffic keeps its source address with or without `NoSNAT`; set it anyway, so the control server and status show the intent.
+
 ## Using from actors
 
 ```go
@@ -143,7 +175,9 @@ They run under `tailscale_sup` (one-for-one, transient restarts). The applicatio
 | Ephemeral | false | The control server removes the node soon after it goes offline |
 | Dir / Store | `ergo-tailscale/<Hostname>` in the user config dir / a file in Dir | Node state: keys and login. A `mem.Store` needs `Ephemeral` |
 | ListenPort | automatic | WireGuard UDP port |
-| AcceptRoutes | false | Use the subnet routes other nodes advertise |
+| AcceptRoutes | false | Use the subnet routes other nodes advertise; with `Tun`, also route them to the tun device |
+| AdvertiseRoutes | none | Subnet routes this node serves (see Subnet routes). Needs `Tun` |
+| NoSNAT | false | Keep the source address of traffic forwarded to the advertised routes |
 | Tun / TunName / MTU | false / `tailscale0` / 1280 | Run on a tun device (see Userspace or tun) |
 | ErgoPort | the first acceptor's | The acceptor peers reach |
 | IdentityPort | 11250 | Tailnet port nodes say who they are on. The same on every node |

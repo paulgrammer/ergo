@@ -1,8 +1,10 @@
 package tailscale
 
 import (
+	"errors"
 	"net"
 	"net/netip"
+	"slices"
 
 	"github.com/tailscale/netlink"
 	"github.com/tailscale/wireguard-go/tun"
@@ -56,4 +58,47 @@ func configureTun(name string, addrs []netip.Addr) error {
 		}
 	}
 	return nil
+}
+
+// syncTunRoutes makes the routes to the tun device besides the tailnet's own
+// be want, given the ones installed before. It returns those installed now.
+func syncTunRoutes(name string, installed, want []netip.Prefix) ([]netip.Prefix, error) {
+	link, err := netlink.LinkByName(name)
+	if err != nil {
+		return installed, err
+	}
+	route := func(p netip.Prefix) *netlink.Route {
+		family := unix.AF_INET
+		if p.Addr().Is6() {
+			family = unix.AF_INET6
+		}
+		return &netlink.Route{
+			LinkIndex: link.Attrs().Index,
+			Dst:       &net.IPNet{IP: p.Addr().AsSlice(), Mask: net.CIDRMask(p.Bits(), p.Addr().BitLen())},
+			Family:    family,
+		}
+	}
+	var errs []error
+	var now []netip.Prefix
+	for _, p := range installed {
+		if slices.Contains(want, p) {
+			now = append(now, p)
+			continue
+		}
+		if err := netlink.RouteDel(route(p)); err != nil {
+			errs = append(errs, err)
+			now = append(now, p)
+		}
+	}
+	for _, p := range want {
+		if slices.Contains(now, p) {
+			continue
+		}
+		if err := netlink.RouteReplace(route(p)); err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		now = append(now, p)
+	}
+	return now, errors.Join(errs...)
 }

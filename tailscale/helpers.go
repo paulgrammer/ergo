@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"slices"
 
 	"ergo.services/ergo/gen"
 )
@@ -87,6 +88,16 @@ func dataPlane(process gen.Process) (plane, error) {
 		return nil, ErrDown
 	}
 	return r.plane, nil
+}
+
+// AdvertiseRoutes replaces the subnet routes the local node advertises
+// (Options.AdvertiseRoutes) while it runs; an empty list stops advertising.
+// The control server must approve them before peers use them; Info.Routes
+// shows the approved ones, and MessageUp is published again when they
+// change. It needs Tun. The routes hold until the application stops.
+func AdvertiseRoutes(process gen.Process, routes []netip.Prefix) error {
+	_, err := call(process, nameNode, requestAdvertise{routes: slices.Clone(routes)})
+	return err
 }
 
 // Monitor subscribes the process to the local Tailscale state. It receives

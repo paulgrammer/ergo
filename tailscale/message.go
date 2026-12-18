@@ -1,5 +1,7 @@
 package tailscale
 
+import "net/netip"
+
 // requestInfo asks the node actor for its Info. It crosses the wire when
 // Lookup targets a remote node.
 type requestInfo struct {
@@ -17,6 +19,12 @@ type requestPlane struct{}
 // replyPlane carries the data plane back; nil while Tailscale is down.
 type replyPlane struct {
 	plane plane
+}
+
+// requestAdvertise asks the node actor to advertise other routes. Local
+// only.
+type requestAdvertise struct {
+	routes []netip.Prefix
 }
 
 // requestInspect asks an actor on this node for what HandleInspect reports,
