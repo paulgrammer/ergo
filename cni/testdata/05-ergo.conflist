@@ -1,0 +1,36 @@
+{
+  "cniVersion": "1.0.0",
+  "name": "ergo",
+  "plugins": [
+    {
+      "type": "bridge",
+      "bridge": "ergo0",
+      "isGateway": true,
+      "ipMasq": false,
+      "hairpinMode": true,
+      "mtu": 1280,
+      "ipam": {
+        "type": "host-local",
+        "ranges": [
+          [
+            {
+              "subnet": "10.244.3.0/24",
+              "gateway": "10.244.3.1"
+            }
+          ]
+        ],
+        "routes": [
+          {
+            "dst": "0.0.0.0/0"
+          }
+        ]
+      }
+    },
+    {
+      "type": "portmap",
+      "capabilities": {
+        "portMappings": true
+      }
+    }
+  ]
+}

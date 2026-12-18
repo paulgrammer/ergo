@@ -1,0 +1,50 @@
+# The smallest Headscale for the test: plain HTTP, its embedded DERP relay
+# only, and a policy (policy.json) that approves the pod subnets.
+server_url: http://headscale:8080
+listen_addr: 0.0.0.0:8080
+metrics_listen_addr: 127.0.0.1:9090
+grpc_listen_addr: 127.0.0.1:50443
+
+noise:
+  private_key_path: /var/lib/headscale/noise_private.key
+
+prefixes:
+  v4: 100.64.0.0/10
+  v6: fd7a:115c:a1e0::/48
+  allocation: sequential
+
+derp:
+  server:
+    enabled: true
+    region_id: 999
+    region_code: headscale
+    region_name: Headscale Embedded DERP
+    stun_listen_addr: 0.0.0.0:3478
+    private_key_path: /var/lib/headscale/derp_server_private.key
+    automatically_add_embedded_derp_region: true
+  # Only the embedded relay: the example needs no internet.
+  urls: []
+  paths: []
+  auto_update_enabled: false
+
+disable_check_updates: true
+
+database:
+  type: sqlite
+  sqlite:
+    path: /var/lib/headscale/db.sqlite
+
+log:
+  level: warn
+
+policy:
+  mode: file
+  path: /etc/headscale/policy.json
+
+dns:
+  magic_dns: true
+  base_domain: cni.internal
+  override_local_dns: false
+
+unix_socket: /var/run/headscale/headscale.sock
+unix_socket_permission: "0770"

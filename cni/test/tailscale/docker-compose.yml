@@ -1,0 +1,83 @@
+# Integration test over tailscale: Headscale (the control server, with its
+# embedded DERP relay) on two networks, and a worker on each. The workers
+# can't reach each other on the underlay, only Headscale, so their traffic
+# is relayed by it. Each runs containerd and an Ergo node with raft,
+# tailscale (on a tun device), cri and cni, and a pod; each advertises its
+# pod subnet, which Headscale approves (policy.json, autoApprovers). w1
+# checks that its pod and w2's reach each other by address, and see each
+# other's own address.
+#
+#   docker compose -f test/tailscale/docker-compose.yml up --build --exit-code-from w1
+#   docker compose -f test/tailscale/docker-compose.yml down -v
+name: cni-test-tailscale
+
+x-worker: &worker
+  build:
+    context: ../../..
+    dockerfile: cni/test/Dockerfile
+  image: cni-test
+  # containerd runs containers, tailscale a tun device.
+  privileged: true
+  depends_on: [headscale]
+  volumes: ["keys:/keys:ro"]
+  # UNREACHABLE cuts the underlay path to the other worker. The workers
+  # wait for Headscale's pre-auth key.
+  entrypoint:
+    - sh
+    - -c
+    - ip route add unreachable $$UNREACHABLE metric 4000 && until [ -s /keys/authkey ]; do sleep 0.5; done && exec entrypoint.sh "$$@"
+    - --
+  command: ["/usr/local/bin/cni.test", "-test.run", "^TestIntegration$", "-test.v", "-test.timeout", "15m"]
+
+services:
+  headscale:
+    image: headscale/headscale:0.29.8-debug # the -debug image has a shell
+    hostname: headscale
+    entrypoint: ["sh", "-c"]
+    # Serve, then create the user the policy approves routes for, and a
+    # reusable pre-auth key for the workers.
+    command:
+      - |
+        rm -f /keys/authkey
+        headscale serve &
+        until headscale users list >/dev/null 2>&1; do sleep 0.5; done
+        headscale users create cni >/dev/null 2>&1 || true
+        headscale preauthkeys create --user 1 --reusable --ephemeral --expiration 24h > /keys/authkey.tmp
+        mv /keys/authkey.tmp /keys/authkey
+        wait
+    volumes:
+      - ./headscale.yaml:/etc/headscale/config.yaml:ro
+      - ./policy.json:/etc/headscale/policy.json:ro
+      - keys:/keys
+    networks: [left, right]
+
+  # TS_DEBUG_USE_DERP_HTTP: Headscale's embedded DERP runs on its plain HTTP
+  # port.
+  w1:
+    <<: *worker
+    hostname: w1
+    environment:
+      { CNI_ROLE: worker, CNI_BACKEND: tailscale, CNI_NODE: w1@w1, CNI_PEERS: "w1@w1,w2@w2", CNI_CHECK: "1",
+        TS_DEBUG_USE_DERP_HTTP: "1", UNREACHABLE: 10.242.0.0/24 }
+    networks: [left]
+    volumes: ["keys:/keys:ro", "w1:/var/lib/containerd"]
+
+  w2:
+    <<: *worker
+    hostname: w2
+    environment:
+      { CNI_ROLE: worker, CNI_BACKEND: tailscale, CNI_NODE: w2@w2, CNI_PEERS: "w1@w1,w2@w2",
+        TS_DEBUG_USE_DERP_HTTP: "1", UNREACHABLE: 10.241.0.0/24 }
+    networks: [right]
+    volumes: ["keys:/keys:ro", "w2:/var/lib/containerd"]
+
+volumes:
+  keys:
+  w1:
+  w2:
+
+networks:
+  left:
+    ipam: { config: [{ subnet: 10.241.0.0/24 }] }
+  right:
+    ipam: { config: [{ subnet: 10.242.0.0/24 }] }

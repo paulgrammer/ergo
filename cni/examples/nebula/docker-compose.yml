@@ -1,0 +1,54 @@
+# The pod network over Nebula. The hub (Nebula's signer, lighthouse and
+# relay, and a raft voter) is on both networks; each worker is on one, and
+# can't reach the other worker on the underlay. Each worker runs containerd
+# and an nginx pod; the cni application gives it an address from the
+# worker's own subnet, and Nebula routes every worker's subnet. Every 5s
+# each pod curls the other's by address.
+name: cni-nebula
+
+x-node: &node
+  build:
+    context: ../../..
+    dockerfile: cni/examples/nebula/Dockerfile
+  image: cni-nebula
+  # containerd runs containers, Nebula a tun device.
+  privileged: true
+
+x-worker: &worker
+  <<: *node
+  depends_on: [hub]
+  # UNREACHABLE cuts the underlay path to the other worker; Nebula's routes
+  # win over it.
+  entrypoint: ["sh", "-c", "ip route add unreachable $$UNREACHABLE metric 4000 && exec entrypoint.sh podnet \"$$@\"", "--"]
+
+services:
+  hub:
+    <<: *node
+    hostname: hub
+    entrypoint: ["podnet", "-role", "hub"]
+    networks: [left, right]
+
+  w1:
+    <<: *worker
+    hostname: w1
+    environment: { UNREACHABLE: 10.252.0.0/24 }
+    networks: [left]
+    # containerd's overlay snapshots need a file system that isn't overlayfs.
+    volumes: ["w1:/var/lib/containerd"]
+
+  w2:
+    <<: *worker
+    hostname: w2
+    environment: { UNREACHABLE: 10.251.0.0/24 }
+    networks: [right]
+    volumes: ["w2:/var/lib/containerd"]
+
+volumes:
+  w1:
+  w2:
+
+networks:
+  left:
+    ipam: { config: [{ subnet: 10.251.0.0/24 }] }
+  right:
+    ipam: { config: [{ subnet: 10.252.0.0/24 }] }

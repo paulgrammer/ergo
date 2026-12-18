@@ -1,0 +1,64 @@
+# Integration test over nebula: a hub (nebula's signer, lighthouse and
+# relay, and a raft voter) on two networks, and a worker on each. The
+# workers can't reach each other on the underlay (each makes the other's
+# network unreachable), only the hub. Each runs containerd and an Ergo node
+# with raft, nebula, cri and cni, and a pod; w1 checks that its pod and
+# w2's reach each other by address, and see each other's own address.
+#
+#   docker compose -f test/docker-compose.yml up --build --exit-code-from w1
+#   docker compose -f test/docker-compose.yml down -v
+name: cni-test
+
+x-node: &node
+  build:
+    context: ../..
+    dockerfile: cni/test/Dockerfile
+  image: cni-test
+  # containerd runs containers, nebula a tun device.
+  privileged: true
+
+x-test: &test
+  ["/usr/local/bin/cni.test", "-test.run", "^TestIntegration$", "-test.v", "-test.timeout", "15m"]
+
+x-worker: &worker
+  <<: *node
+  depends_on: [hub]
+  # UNREACHABLE cuts the underlay path to the other worker; nebula's routes
+  # win over it.
+  entrypoint: ["sh", "-c", "ip route add unreachable $$UNREACHABLE metric 4000 && exec entrypoint.sh \"$$@\"", "--"]
+  command: *test
+
+services:
+  hub:
+    <<: *node
+    hostname: hub
+    entrypoint: *test
+    environment: { CNI_ROLE: hub, CNI_BACKEND: nebula, NEBULA_DEBUG: "${NEBULA_DEBUG:-}", CNI_NODE: hub@hub, CNI_PEERS: "hub@hub,w1@w1,w2@w2" }
+    networks: [left, right]
+
+  w1:
+    <<: *worker
+    hostname: w1
+    environment:
+      { CNI_ROLE: worker, CNI_BACKEND: nebula, NEBULA_DEBUG: "${NEBULA_DEBUG:-}", CNI_NODE: w1@w1, CNI_PEERS: "hub@hub,w1@w1,w2@w2", CNI_CHECK: "1", UNREACHABLE: 10.232.0.0/24 }
+    networks: [left]
+    # containerd's overlay snapshots need a file system that isn't overlayfs.
+    volumes: ["w1:/var/lib/containerd"]
+
+  w2:
+    <<: *worker
+    hostname: w2
+    environment:
+      { CNI_ROLE: worker, CNI_BACKEND: nebula, NEBULA_DEBUG: "${NEBULA_DEBUG:-}", CNI_NODE: w2@w2, CNI_PEERS: "hub@hub,w1@w1,w2@w2", UNREACHABLE: 10.231.0.0/24 }
+    networks: [right]
+    volumes: ["w2:/var/lib/containerd"]
+
+volumes:
+  w1:
+  w2:
+
+networks:
+  left:
+    ipam: { config: [{ subnet: 10.231.0.0/24 }] }
+  right:
+    ipam: { config: [{ subnet: 10.232.0.0/24 }] }
