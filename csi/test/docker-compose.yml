@@ -1,0 +1,55 @@
+# Integration test: a volume of the CSI hostpath driver (csi-driver-host-path)
+# created, mounted, written, unmounted and deleted, twice. First the
+# application starts the driver as the plugin's Command; then the cri
+# application runs the driver's official image as the plugin's Image, with
+# containerd, which runs in the test container as the cri application's own
+# test runs it (../../cri/test/containerd). The driver mounts, so the test
+# container is privileged; its mounts are made shared, so that those the
+# driver's container makes show in the test.
+#
+#   docker compose -f test/docker-compose.yml run --rm test
+name: csi-test
+
+services:
+  test:
+    build:
+      context: .
+      additional_contexts:
+        containerd: ../../cri/test/containerd
+      dockerfile_inline: |
+        FROM registry.k8s.io/sig-storage/hostpathplugin:v1.15.0 AS driver
+        FROM golang:1.26
+        RUN apt-get update && apt-get install -y --no-install-recommends \
+                containerd runc containernetworking-plugins iptables \
+            && rm -rf /var/lib/apt/lists/* \
+            && mkdir -p /opt/cni /etc/cni/net.d /etc/containerd \
+            && ln -s /usr/lib/cni /opt/cni/bin \
+            && containerd config default > /etc/containerd/config.toml
+        COPY --from=containerd 10-ergo.conflist /etc/cni/net.d/
+        COPY --from=containerd entrypoint.sh /usr/local/bin/
+        COPY --from=driver /hostpathplugin /usr/local/bin/hostpathplugin
+        ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
+    image: csi-test
+    privileged: true
+    working_dir: /src
+    volumes:
+      - ..:/src
+      # The cri module, for the replace in go.mod.
+      - ../../cri:/cri:ro
+      - gomod:/go/pkg/mod
+      - gocache:/root/.cache/go-build
+      # containerd's overlay snapshots need a file system that isn't
+      # overlayfs itself.
+      - containerd:/var/lib/containerd
+    environment:
+      HOSTPATH_PLUGIN: /usr/local/bin/hostpathplugin
+      HOSTPATH_IMAGE: registry.k8s.io/sig-storage/hostpathplugin:v1.15.0
+    command:
+      - sh
+      - -c
+      - mount --make-rshared / && exec go test -tags integration -run Integration -v -count=1 -timeout 8m .
+
+volumes:
+  gomod:
+  gocache:
+  containerd:

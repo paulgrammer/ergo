@@ -1,0 +1,15 @@
+# One node with its CSI plugin inside it: the application starts the
+# hostpath driver as the plugin's Command. The driver mounts, so the
+# container is privileged; the node and the plugin share the container, so
+# they see the same socket, staging directory and targets without any
+# shared volumes.
+name: csi-selfcontained
+
+services:
+  storage:
+    build:
+      context: ../..
+      dockerfile: examples/selfcontained/Dockerfile
+    image: csi-selfcontained
+    hostname: storage
+    privileged: true

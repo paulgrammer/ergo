@@ -1,0 +1,60 @@
+# A volume of the CSI hostpath driver, written on worker-a and read back on
+# worker-b. The driver runs in its own container; the nodes reach it on a
+# socket in the shared volume "csi". It mounts the volume where the nodes
+# ask (StateDir for staging, /mnt/data for the targets), so those two
+# directories are shared with mount propagation: rshared in the driver, so
+# its mounts show in the workers. That needs a Docker host whose ./state and
+# ./mnt can be shared mounts (Linux; Docker Desktop's VM may refuse it).
+name: csi-hostpath
+
+x-node: &node
+  build:
+    context: ../..
+    dockerfile: examples/hostpath/Dockerfile
+  image: csi-hostpath
+  depends_on: [driver]
+
+x-shared: &shared
+  - csi:/csi
+  - type: bind
+    source: ./state
+    target: /var/lib/ergo-csi
+    bind: {propagation: rshared, create_host_path: true}
+  - type: bind
+    source: ./mnt
+    target: /mnt/data
+    bind: {propagation: rshared, create_host_path: true}
+
+services:
+  driver:
+    image: registry.k8s.io/sig-storage/hostpathplugin:v1.15.0
+    command:
+      - --drivername=hostpath.csi.k8s.io
+      - --endpoint=unix:///csi/csi.sock
+      - --nodeid=hostpath
+      - --enable-attach=true
+    privileged: true
+    volumes: *shared
+
+  controller:
+    <<: *node
+    hostname: controller
+    command: ["-role", "controller"]
+    volumes: *shared
+
+  worker-a:
+    <<: *node
+    hostname: worker-a
+    command: ["-role", "writer"]
+    depends_on: [driver, controller]
+    volumes: *shared
+
+  worker-b:
+    <<: *node
+    hostname: worker-b
+    command: ["-role", "reader"]
+    depends_on: [driver, controller]
+    volumes: *shared
+
+volumes:
+  csi:

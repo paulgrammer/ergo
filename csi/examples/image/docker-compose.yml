@@ -1,0 +1,24 @@
+# One node with its CSI plugin run from the driver's official image: the
+# cri application has containerd run the hostpath driver in a pod. containerd
+# runs in the node's container, which is privileged, as a node running
+# containers is; its mounts are made shared, so that those the driver's
+# container makes show in the node.
+name: csi-image
+
+services:
+  storage:
+    build:
+      context: ../..
+      dockerfile: examples/image/Dockerfile
+      additional_contexts:
+        cri: ../../../cri
+    image: csi-image
+    hostname: storage
+    privileged: true
+    volumes:
+      # containerd's overlay snapshots need a file system that isn't
+      # overlayfs itself.
+      - containerd:/var/lib/containerd
+
+volumes:
+  containerd:
